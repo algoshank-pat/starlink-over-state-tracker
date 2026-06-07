@@ -51,12 +51,15 @@ CELESTRAK_TLE_URL = (
     "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle"
 )
 
-# Space-Track.org — free US government satellite catalog (mirrors CelesTrak).
+# Space-Track.org — free US government satellite catalog.
+# NOTE: The Sept-2025 notice about "SpaceX ephemerides" being removed refers to
+# high-precision trajectory files.  TLE data (what this app uses) is a completely
+# separate dataset still available via the GP (General Perturbations) endpoint below.
 # Register free at: https://www.space-track.org/auth/createAccount
 SPACETRACK_LOGIN_URL  = "https://www.space-track.org/ajaxauth/login"
 SPACETRACK_TLE_URL    = (
     "https://www.space-track.org/basicspacedata/query/class/gp"
-    "/CONSTELLATION/starlink/format/tle/orderby/NORAD_CAT_ID/limit/10000"
+    "/OBJECT_NAME/~~STARLINK/format/tle/orderby/NORAD_CAT_ID/emptyresult/show"
 )
 
 TLE_CACHE_TTL = 3600 * 6  # st.cache_data TTL — controls in-memory reuse
@@ -405,26 +408,27 @@ def _celestrak_rate_limited(text: str) -> bool:
 
 def _fetch_via_spacetrack(email: str, password: str) -> str | None:
     """
-    Log in to Space-Track.org and download the full Starlink TLE catalog.
+    Log in to Space-Track.org and download the Starlink TLE catalog.
 
-    Space-Track is the authoritative US government satellite database
-    (https://www.space-track.org). Free account required — register at
-    https://www.space-track.org/auth/createAccount
+    Uses the GP (General Perturbations) endpoint — completely separate from the
+    SpaceX ephemeris files that Space-Track deprecated in July 2025.  TLEs are
+    still available and this endpoint is unaffected by that change.
 
-    Returns raw TLE text on success, None on any error.
+    Returns raw TLE text on success, 'LOGIN_FAILED' on bad credentials, None on
+    network/other error.
     """
     try:
         with requests.Session() as s:
-            # Authenticate
             login_resp = s.post(
                 SPACETRACK_LOGIN_URL,
                 data={"identity": email, "password": password},
                 timeout=20,
             )
+            # Space-Track returns 200 for bad credentials but includes "Failed"
             if login_resp.status_code != 200 or "Failed" in login_resp.text:
-                return None
-            # Fetch TLEs
-            tle_resp = s.get(SPACETRACK_TLE_URL, timeout=30)
+                return "LOGIN_FAILED"
+
+            tle_resp = s.get(SPACETRACK_TLE_URL, timeout=40)
             tle_resp.raise_for_status()
             text = tle_resp.text
             if _is_valid_tle(text):
@@ -510,7 +514,12 @@ def fetch_starlink_tles(st_email: str = "", st_password: str = "") -> list[tuple
 
     # 2. Space-Track.org (free account, not IP-blocked)
     if st_email and st_password:
-        text = _fetch_via_spacetrack(st_email, st_password)
+        result = _fetch_via_spacetrack(st_email, st_password)
+        if result == "LOGIN_FAILED":
+            raise RuntimeError(
+                "Space-Track.org login failed — check your email and password in the sidebar."
+            )
+        text = result if result else None
 
     # 3. curl (bypasses Cloudflare WAF via different TLS fingerprint)
     if not text:
@@ -1243,8 +1252,14 @@ def render_tle_sidebar() -> tuple[str, str]:
         # ---- Option A: Space-Track.org (recommended) ----
         st.markdown(
             "**Option A — Space-Track.org** *(recommended)*  \n"
-            "Free US government satellite database. Not IP-blocked.  \n"
+            "Free US government satellite catalog. Not IP-blocked.  \n"
             "[Register free →](https://www.space-track.org/auth/createAccount)"
+        )
+        st.info(
+            "ℹ️ The July 2025 Space-Track notice about removing 'SpaceX ephemerides' "
+            "refers to high-precision trajectory files — **not TLEs**. "
+            "This app uses TLE data, which is still fully available.",
+            icon=None,
         )
         email = st.text_input("Space-Track email", key="st_email",
                               placeholder="you@example.com")
