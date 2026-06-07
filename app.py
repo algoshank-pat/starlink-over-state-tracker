@@ -42,10 +42,19 @@ from skyfield.api import EarthSatellite, load, wgs84
 # Constants
 # ---------------------------------------------------------------------------
 
-CELESTRAK_URL = (
-    "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle"
-)
 TLE_CACHE_TTL = 3600 * 6  # 6 hours — be a good CelesTrak citizen
+
+# Tried in order; first successful response wins.
+CELESTRAK_URLS = [
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle",
+    "https://celestrak.com/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle",
+    "https://celestrak.com/NORAD/elements/starlink.txt",
+    "https://celestrak.org/pub/TLE/catalog/starlink.txt",
+]
+
+# Local file cache — written on every successful network fetch so the app
+# survives future outages by falling back to the last known-good TLE set.
+TLE_FILE_CACHE = Path(".cache_starlink_tles.txt")
 
 STATES_GEOJSON_URL = (
     "https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/"
@@ -317,39 +326,54 @@ def build_state_geojson_layer(geojson_raw: dict, selected_state: str) -> pdk.Lay
 @st.cache_data(ttl=TLE_CACHE_TTL, show_spinner="Fetching Starlink TLEs…")
 def fetch_starlink_tles() -> list[tuple[str, str, str]]:
     """
-    Fetch Starlink TLEs from CelesTrak and parse into (name, line1, line2) tuples.
-    Cached for TLE_CACHE_TTL seconds so CelesTrak is not hammered on each rerun.
+    Fetch Starlink TLEs and parse into (name, line1, line2) tuples.
 
-    Raises on network/HTTP failure so that @st.cache_data does NOT cache the
-    error — the next rerun will retry the request instead of returning a stale [].
+    Strategy:
+      1. Try each URL in CELESTRAK_URLS with browser-like headers.
+      2. On success, write the raw text to TLE_FILE_CACHE (local backup).
+      3. If every URL fails but a local backup exists, use it silently.
+      4. If everything fails, raise so @st.cache_data does NOT cache the
+         failure — the next rerun will retry rather than return a stale [].
     """
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
+            "Chrome/125.0.0.0 Safari/537.36"
         ),
-        "Accept": "text/plain,*/*",
+        "Accept": "text/plain, text/html, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Connection": "keep-alive",
     }
-    # Try the primary GP endpoint, then fall back to the legacy .txt URL
-    urls = [
-        CELESTRAK_URL,
-        "https://celestrak.org/NORAD/elements/starlink.txt",
-    ]
-    last_exc: Exception | None = None
+
     text: str | None = None
-    for url in urls:
+    errors: list[str] = []
+
+    for url in CELESTRAK_URLS:
         try:
-            resp = requests.get(url, timeout=20, headers=headers)
-            resp.raise_for_status()
-            text = resp.text
-            break
+            with requests.Session() as s:
+                s.headers.update(headers)
+                resp = s.get(url, timeout=20, allow_redirects=True)
+                resp.raise_for_status()
+                candidate = resp.text
+                # Sanity check: real TLE data has lines starting with "1 " and "2 "
+                if "1 " in candidate and "2 " in candidate:
+                    text = candidate
+                    TLE_FILE_CACHE.write_text(text, encoding="utf-8")
+                    break
         except Exception as exc:  # noqa: BLE001
-            last_exc = exc
+            errors.append(f"{url} → {exc}")
 
     if text is None:
-        # Raising (not returning) keeps the result uncached so the next run retries
-        raise RuntimeError(f"Could not fetch TLEs: {last_exc}")
+        if TLE_FILE_CACHE.exists():
+            # Use the last successful download as a fallback
+            text = TLE_FILE_CACHE.read_text(encoding="utf-8")
+        else:
+            raise RuntimeError(
+                "All CelesTrak URLs failed and no local cache exists.\n"
+                + "\n".join(errors)
+            )
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     triples: list[tuple[str, str, str]] = []
