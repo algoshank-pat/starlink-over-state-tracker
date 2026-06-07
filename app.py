@@ -1114,12 +1114,14 @@ def _build_regional_sat_df(
     logged_norads: set[str],
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Propagate all satellites to `dt` and classify those over the region.
+    Propagate all satellites to `dt` and classify for the map.
 
-    Color tiers:
+    Color tiers (checked in priority order):
       • Purple  [160, 32, 240] — nadir currently inside selected state
-      • Green   [50, 200, 100] — previously logged over selected state, now in region
-      • Orange  [255, 140, 0]  — in region, never visited selected state
+      • Green   [50, 200, 100] — passed through selected state this session;
+                                 tracked WHEREVER they are on the globe
+      • Orange  [255, 140, 0]  — currently over a neighboring state, never
+                                 visited the selected state this session
 
     Returns (map_df, over_state_df):
       map_df        — all colored rows for ScatterplotLayer
@@ -1140,7 +1142,8 @@ def _build_regional_sat_df(
         norad = norad_id_from_line1(tle_triples[i][1])
 
         if state_polygon and pt.within(state_polygon):
-            color  = [160, 32, 240, 230]   # purple — over selected state right now
+            # Purple — directly over selected state right now
+            color  = [160, 32, 240, 230]
             radius = 36000
             over_state_rows.append({
                 "Satellite Name": satellites[i].name,
@@ -1148,14 +1151,16 @@ def _build_regional_sat_df(
                 "Latitude": round(float(lat), 4),
                 "Longitude": round(float(lon), 4),
             })
+        elif norad in logged_norads:
+            # Green — passed through selected state this session; show globally
+            color  = [50, 200, 100, 230]
+            radius = 32000
         elif pt.within(regional_polygon):
-            if norad in logged_norads:
-                color = [50, 200, 100, 230]   # green — passed through, now nearby
-            else:
-                color = [255, 140, 0, 230]    # orange — regional, never visited
+            # Orange — in neighboring region, never visited selected state
+            color  = [255, 140, 0, 230]
             radius = 32000
         else:
-            continue
+            continue  # not relevant — skip
 
         map_rows.append({
             "Satellite Name": satellites[i].name,
