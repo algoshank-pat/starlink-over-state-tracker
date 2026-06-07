@@ -50,10 +50,18 @@ from skyfield.api import EarthSatellite, load, wgs84
 CELESTRAK_TLE_URL = (
     "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle"
 )
+
+# Space-Track.org — free US government satellite catalog (mirrors CelesTrak).
+# Register free at: https://www.space-track.org/auth/createAccount
+SPACETRACK_LOGIN_URL  = "https://www.space-track.org/ajaxauth/login"
+SPACETRACK_TLE_URL    = (
+    "https://www.space-track.org/basicspacedata/query/class/gp"
+    "/CONSTELLATION/starlink/format/tle/orderby/NORAD_CAT_ID/limit/10000"
+)
+
 TLE_CACHE_TTL = 3600 * 6  # st.cache_data TTL — controls in-memory reuse
 
 # Daily on-disk cache: one file per calendar date (UTC).
-# Keeps today's TLEs across Streamlit reruns without hitting CelesTrak again.
 def _tle_cache_path() -> Path:
     return Path(f".cache_starlink_{datetime.now(timezone.utc).strftime('%Y%m%d')}.txt")
 
@@ -395,6 +403,37 @@ def _celestrak_rate_limited(text: str) -> bool:
     return "has not updated since your last successful download" in text
 
 
+def _fetch_via_spacetrack(email: str, password: str) -> str | None:
+    """
+    Log in to Space-Track.org and download the full Starlink TLE catalog.
+
+    Space-Track is the authoritative US government satellite database
+    (https://www.space-track.org). Free account required — register at
+    https://www.space-track.org/auth/createAccount
+
+    Returns raw TLE text on success, None on any error.
+    """
+    try:
+        with requests.Session() as s:
+            # Authenticate
+            login_resp = s.post(
+                SPACETRACK_LOGIN_URL,
+                data={"identity": email, "password": password},
+                timeout=20,
+            )
+            if login_resp.status_code != 200 or "Failed" in login_resp.text:
+                return None
+            # Fetch TLEs
+            tle_resp = s.get(SPACETRACK_TLE_URL, timeout=30)
+            tle_resp.raise_for_status()
+            text = tle_resp.text
+            if _is_valid_tle(text):
+                return text
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _fetch_via_curl(url: str) -> str | None:
     """
     Download `url` using the system curl executable.
@@ -447,34 +486,44 @@ def _fetch_via_urllib(url: str) -> str | None:
 
 
 @st.cache_data(ttl=TLE_CACHE_TTL, show_spinner="Downloading Starlink TLEs…")
-def fetch_starlink_tles() -> list[tuple[str, str, str]]:
+def fetch_starlink_tles(st_email: str = "", st_password: str = "") -> list[tuple[str, str, str]]:
     """
     Fetch Starlink TLEs and parse into (name, line1, line2) tuples.
 
-    Download strategy (fastest / most reliable first):
-      1. Daily on-disk cache  — if today's file exists, use it instantly.
-      2. curl.exe             — ships with Windows 10/11; bypasses Cloudflare WAF.
-      3. urllib               — different TLS fingerprint fallback.
-      4. CelesTrak rate-limit — if server says 'no update', use yesterday's cache.
-      5. Sidebar upload       — user-supplied file used if everything else fails.
+    Download priority:
+      1. Today's dated on-disk cache — instant, no network needed.
+      2. Space-Track.org (if credentials supplied) — most reliable, not IP-blocked.
+      3. curl.exe — Windows built-in, different TLS fingerprint from Python.
+      4. urllib   — additional TLS fingerprint variant.
+      5. Any existing cache file from a previous day.
+      6. Sidebar file upload — manual last resort.
 
     Raises on total failure so @st.cache_data does NOT cache the error.
     """
     cache_path = _tle_cache_path()
 
-    # 1. Use today's on-disk cache if it already exists
+    # 1. Today's cache
     if cache_path.exists():
         return _parse_tle_text(cache_path.read_text(encoding="utf-8"))
 
-    # 2. Try curl (bypasses Cloudflare WAF)
-    text = _fetch_via_curl(CELESTRAK_TLE_URL)
+    text: str | None = None
 
-    # 3. Fallback: urllib
+    # 2. Space-Track.org (free account, not IP-blocked)
+    if st_email and st_password:
+        text = _fetch_via_spacetrack(st_email, st_password)
+
+    # 3. curl (bypasses Cloudflare WAF via different TLS fingerprint)
     if not text:
-        text = _fetch_via_urllib(CELESTRAK_TLE_URL)
+        text = _fetch_via_curl(CELESTRAK_TLE_URL)
 
-    # 4. Rate-limited — fall back to most recent existing cache file
-    if text == "RATE_LIMITED" or not text:
+    # 4. urllib fallback
+    if not text:
+        result = _fetch_via_urllib(CELESTRAK_TLE_URL)
+        if result and result != "RATE_LIMITED":
+            text = result
+
+    # 5. Any previous day's cache
+    if not text:
         existing = sorted(Path(".").glob(".cache_starlink_*.txt"), reverse=True)
         if existing:
             return _parse_tle_text(existing[0].read_text(encoding="utf-8"))
@@ -483,10 +532,9 @@ def fetch_starlink_tles() -> list[tuple[str, str, str]]:
         cache_path.write_text(text, encoding="utf-8")
         return _parse_tle_text(text)
 
-    # 5. Total failure
     raise RuntimeError(
-        "Could not download TLEs automatically. "
-        "Use the sidebar uploader to load a TLE file from your browser."
+        "Could not download TLEs. Enter Space-Track.org credentials in the sidebar "
+        "or upload a TLE file manually."
     )
 
 
@@ -1183,29 +1231,41 @@ def render_report() -> None:
 # ---------------------------------------------------------------------------
 
 
-def render_tle_sidebar() -> None:
+def render_tle_sidebar() -> tuple[str, str]:
     """
-    Sidebar panel for manual TLE loading.
+    Sidebar panel for TLE data configuration.
 
-    CelesTrak blocks automated Python requests via Cloudflare WAF.
-    A browser can download the file fine — this widget lets the user
-    drop that file straight into the app.
+    Returns (email, password) for Space-Track.org — empty strings if not set.
     """
     with st.sidebar:
-        st.markdown("### 🛰️ TLE Data")
+        st.markdown("### 🛰️ TLE Data Source")
+
+        # ---- Option A: Space-Track.org (recommended) ----
         st.markdown(
-            "If satellite data fails to load automatically, download the TLE "
-            "file manually and upload it here."
+            "**Option A — Space-Track.org** *(recommended)*  \n"
+            "Free US government satellite database. Not IP-blocked.  \n"
+            "[Register free →](https://www.space-track.org/auth/createAccount)"
         )
+        email = st.text_input("Space-Track email", key="st_email",
+                              placeholder="you@example.com")
+        password = st.text_input("Space-Track password", key="st_password",
+                                 type="password", placeholder="••••••••")
+        if email and password:
+            st.caption("✅ Credentials set — will use Space-Track on next fetch.")
+        else:
+            st.caption("Enter credentials above for automatic downloads.")
+
+        st.markdown("---")
+
+        # ---- Option B: Manual upload ----
         st.markdown(
-            "**Step 1** — Open this link in your browser and save the page "
-            "(`Ctrl+S`) as a plain `.txt` file:  \n"
+            "**Option B — Upload TLE file manually**  \n"
+            "Visit in your browser and save as `.txt`:  \n"
             "`celestrak.org/NORAD/elements/`  \n"
             "`gp.php?GROUP=starlink&FORMAT=tle`"
         )
-        st.markdown("**Step 2** — Upload the saved file below:")
         uploaded = st.file_uploader(
-            "Upload Starlink TLE file", type=["txt", "tle"], label_visibility="collapsed"
+            "Upload TLE file", type=["txt", "tle"], label_visibility="collapsed"
         )
         if uploaded is not None:
             try:
@@ -1216,17 +1276,22 @@ def render_tle_sidebar() -> None:
                     fetch_starlink_tles.clear()
                     st.rerun()
                 else:
-                    st.error("File doesn't look like TLE data. Make sure you saved the raw text.")
+                    st.error("File doesn't look like TLE data.")
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Could not read file: {exc}")
 
+        st.markdown("---")
+
+        # ---- Cache status ----
         existing = sorted(Path(".").glob(".cache_starlink_*.txt"), reverse=True)
         if existing:
             age_min = int((datetime.now(timezone.utc).timestamp() - existing[0].stat().st_mtime) / 60)
             freshness = "🟢 fresh" if age_min < 120 else "🟡 stale"
-            st.caption(f"TLE cache: {existing[0].name}  \n{age_min} min old — {freshness}")
+            st.caption(f"Cache: `{existing[0].name}`  \n{age_min} min old — {freshness}")
         else:
-            st.caption("No local TLE cache yet.")
+            st.caption("No local TLE cache.")
+
+    return email, password
 
 
 def main() -> None:
@@ -1235,14 +1300,16 @@ def main() -> None:
     geometries = load_state_geometries()
     geojson_raw = load_geojson_raw()
 
-    render_tle_sidebar()
+    st_email, st_password = render_tle_sidebar()
 
     try:
-        tle_triples = fetch_starlink_tles()
+        tle_triples = fetch_starlink_tles(st_email, st_password)
     except Exception as exc:  # noqa: BLE001
         st.error(
-            "**Could not fetch TLE data.** CelesTrak is blocking automated requests.  \n"
-            "👉 Open the sidebar (← arrow, top-left) and upload a TLE file manually."
+            "**Could not load TLE data.**  \n"
+            "👉 Open the sidebar and enter your **Space-Track.org** credentials "
+            "(free account at space-track.org/auth/createAccount), "
+            "or upload a TLE file manually."
         )
         tle_triples = []
     satellites: list[EarthSatellite] = build_satellites(tle_triples) if tle_triples else []
