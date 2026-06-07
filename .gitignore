@@ -1,3 +1,6 @@
+# Stored credentials (never commit)
+.starlink_credentials.json
+
 # Runtime-generated output files
 .cache_us_states.json
 .cache_starlink_*.txt

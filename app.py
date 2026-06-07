@@ -64,9 +64,38 @@ SPACETRACK_TLE_URL    = (
 
 TLE_CACHE_TTL = 3600 * 6  # st.cache_data TTL — controls in-memory reuse
 
+CREDENTIALS_FILE = Path(".starlink_credentials.json")
+
 # Daily on-disk cache: one file per calendar date (UTC).
 def _tle_cache_path() -> Path:
     return Path(f".cache_starlink_{datetime.now(timezone.utc).strftime('%Y%m%d')}.txt")
+
+
+def _load_credentials() -> tuple[str, str]:
+    """Load saved Space-Track credentials from disk. Returns ('', '') if not found."""
+    try:
+        if CREDENTIALS_FILE.exists():
+            data = json.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+            return data.get("email", ""), data.get("password", "")
+    except Exception:
+        pass
+    return "", ""
+
+
+def _save_credentials(email: str, password: str) -> None:
+    """Persist Space-Track credentials to disk."""
+    CREDENTIALS_FILE.write_text(
+        json.dumps({"email": email, "password": password}),
+        encoding="utf-8",
+    )
+
+
+def _clear_credentials() -> None:
+    """Delete stored credentials file."""
+    try:
+        CREDENTIALS_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 STATES_GEOJSON_URL = (
     "https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/"
@@ -1295,8 +1324,16 @@ def render_tle_sidebar() -> tuple[str, str]:
     """
     Sidebar panel for TLE data configuration.
 
+    Credentials are loaded from disk on first render and pre-filled.
     Returns (email, password) for Space-Track.org — empty strings if not set.
     """
+    # Load saved credentials once into session state so widgets stay stable
+    if "cred_loaded" not in st.session_state:
+        saved_email, saved_pw = _load_credentials()
+        st.session_state["st_email"]   = saved_email
+        st.session_state["st_password"] = saved_pw
+        st.session_state["cred_loaded"] = True
+
     with st.sidebar:
         st.markdown("### 🛰️ TLE Data Source")
 
@@ -1312,14 +1349,39 @@ def render_tle_sidebar() -> tuple[str, str]:
             "This app uses TLE data, which is still fully available.",
             icon=None,
         )
-        email = st.text_input("Space-Track email", key="st_email",
-                              placeholder="you@example.com")
+
+        email    = st.text_input("Space-Track email",    key="st_email",
+                                 placeholder="you@example.com")
         password = st.text_input("Space-Track password", key="st_password",
                                  type="password", placeholder="••••••••")
-        if email and password:
-            st.caption("✅ Credentials set — will use Space-Track on next fetch.")
+
+        saved_email, saved_pw = _load_credentials()
+        creds_on_disk = bool(saved_email and saved_pw)
+
+        col_save, col_clear = st.columns(2)
+        with col_save:
+            if st.button("💾 Save", use_container_width=True,
+                         help="Store credentials on disk so you never have to re-enter them"):
+                if email and password:
+                    _save_credentials(email, password)
+                    st.success("Saved!")
+                else:
+                    st.warning("Enter both fields first.")
+        with col_clear:
+            if st.button("🗑 Clear", use_container_width=True,
+                         disabled=not creds_on_disk,
+                         help="Delete stored credentials from disk"):
+                _clear_credentials()
+                st.session_state["st_email"]   = ""
+                st.session_state["st_password"] = ""
+                st.rerun()
+
+        if creds_on_disk:
+            st.caption(f"✅ Credentials saved for **{saved_email}**")
+        elif email and password:
+            st.caption("⚠️ Not saved yet — click 💾 Save to persist.")
         else:
-            st.caption("Enter credentials above for automatic downloads.")
+            st.caption("Enter credentials above, then click 💾 Save.")
 
         st.markdown("---")
 
