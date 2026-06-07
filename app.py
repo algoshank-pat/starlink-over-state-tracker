@@ -4,9 +4,8 @@ Starlink Over-State Tracker
 Tracks Starlink satellites whose sub-satellite point (nadir) falls inside
 any of the 50 US states using deterministic orbital mechanics.
 
-State geometries: Natural Earth 1:110m admin-1 boundaries bundled via the
-`geodatasets` package (no separate download needed; fetched once from the
-Natural Earth CDN and cached locally by geopandas/geodatasets).
+State geometries: Natural Earth 1:110m admin-1 boundaries — fetched once
+from the PublicaMundi GeoJSON mirror and cached to .cache_us_states.json.
 
 How to run
 ----------
@@ -16,20 +15,20 @@ How to run
 Output files (written to the working directory):
     {state}_active_session.csv          — live pass log (overwritten each new session)
     {state}_session_report_{TS}.md      — Markdown report written on Stop
+
+Timezone: all display times use America/Chicago (CT).
+          Internal orbital math always uses UTC.
 """
 
 from __future__ import annotations
 
 import csv
-import io
 import json
 import math
-import os
-import time
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -48,15 +47,23 @@ CELESTRAK_URL = (
 )
 TLE_CACHE_TTL = 3600 * 6  # 6 hours — be a good CelesTrak citizen
 
-# Natural Earth GeoJSON for US states (admin-1 level, 110m resolution).
-# Hosted by nvkelso/natural-earth-vector on GitHub.
 STATES_GEOJSON_URL = (
     "https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/"
     "data/geojson/us-states.json"
 )
 STATES_GEOJSON_CACHE = Path(".cache_us_states.json")
 
-REFRESH_INTERVAL = "10s"  # fragment auto-refresh while tracking
+REFRESH_INTERVAL = "10s"
+
+# ESRI World Imagery tile URL — free, no API key required.
+# Used as the satellite base map when tracking is active.
+ESRI_SAT_TILE = (
+    "https://server.arcgisonline.com/ArcGIS/rest/services/"
+    "World_Imagery/MapServer/tile/{z}/{y}/{x}"
+)
+
+# Minnesota / Central Time
+CENTRAL_TZ = ZoneInfo("America/Chicago")
 
 # US state approximate centers for map viewport (lat, lon, zoom)
 STATE_VIEWPORTS: dict[str, tuple[float, float, int]] = {
@@ -172,12 +179,12 @@ def _init_state() -> None:
     """Initialise all session-state keys once per browser session."""
     defaults: dict = {
         "mode": "idle",
-        "selected_state": "California",
-        "start_timestamp": None,   # datetime (UTC)
-        "last_log_timestamp": None,  # datetime of most recent CSV row
-        "session_log": [],          # list[dict] — in-memory mirror of CSV rows
-        "slider_value": None,       # datetime chosen by time-travel slider
-        "report_md": None,          # Markdown string of last report
+        "selected_state": "Minnesota",
+        "start_timestamp": None,
+        "last_log_timestamp": None,
+        "session_log": [],
+        "slider_value": None,
+        "report_md": None,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -199,7 +206,7 @@ _VALID_TRANSITIONS: dict[TrackingMode, set[TrackingMode]] = {
 
 
 def _transition(new_mode: TrackingMode) -> None:
-    """Apply a mode transition, raising if invalid."""
+    """Apply a mode transition; show an error and bail on invalid transitions."""
     current: TrackingMode = st.session_state.mode
     if new_mode not in _VALID_TRANSITIONS.get(current, set()):
         st.error(f"Invalid transition: {current} → {new_mode}")
@@ -208,7 +215,7 @@ def _transition(new_mode: TrackingMode) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Geometry: load US state polygons
+# Geometry & GeoJSON loading
 # ---------------------------------------------------------------------------
 
 
@@ -216,9 +223,7 @@ def _transition(new_mode: TrackingMode) -> None:
 def load_state_geometries() -> dict[str, object]:
     """
     Return a dict mapping state name → Shapely polygon/multipolygon.
-
-    Source: PublicaMundi GeoJSON mirror of Natural Earth US states (110m).
-    Cached to disk so subsequent runs are instant even offline.
+    Also ensures the GeoJSON cache file exists on disk for load_geojson_raw().
     """
     if STATES_GEOJSON_CACHE.exists():
         raw = STATES_GEOJSON_CACHE.read_text(encoding="utf-8")
@@ -233,11 +238,70 @@ def load_state_geometries() -> dict[str, object]:
             return {}
 
     geojson = json.loads(raw)
-    geometries: dict[str, object] = {}
-    for feature in geojson["features"]:
-        name: str = feature["properties"].get("name", "")
-        geometries[name] = shape(feature["geometry"])
-    return geometries
+    return {
+        feat["properties"].get("name", ""): shape(feat["geometry"])
+        for feat in geojson["features"]
+    }
+
+
+@st.cache_data(show_spinner=False)
+def load_geojson_raw() -> dict:
+    """
+    Return the raw GeoJSON dict (FeatureCollection) for use in pydeck GeoJsonLayer.
+    Reads from the disk cache written by load_state_geometries(); falls back to
+    a fresh network request if the cache is somehow missing.
+    """
+    if STATES_GEOJSON_CACHE.exists():
+        return json.loads(STATES_GEOJSON_CACHE.read_text(encoding="utf-8"))
+    try:
+        resp = requests.get(STATES_GEOJSON_URL, timeout=15)
+        resp.raise_for_status()
+        raw = resp.text
+        STATES_GEOJSON_CACHE.write_text(raw, encoding="utf-8")
+        return json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return {"type": "FeatureCollection", "features": []}
+
+
+def build_state_geojson_layer(geojson_raw: dict, selected_state: str) -> pdk.Layer:
+    """
+    Build a pydeck GeoJsonLayer for all 50 states.
+
+    The selected state gets a vivid blue fill; all others are muted/dark so the
+    selected state stands out clearly against the base map.
+    """
+    features_colored = []
+    for feature in geojson_raw.get("features", []):
+        name = feature["properties"].get("name", "")
+        feat = {
+            "type": feature["type"],
+            "geometry": feature["geometry"],
+            "properties": {
+                **feature["properties"],
+                # Per-feature fill injected here so pydeck can pick it up
+                "fill_color": (
+                    [88, 166, 255, 170] if name == selected_state
+                    else [30, 50, 75, 60]
+                ),
+                "line_color": (
+                    [255, 255, 255, 220] if name == selected_state
+                    else [80, 110, 150, 160]
+                ),
+            },
+        }
+        features_colored.append(feat)
+
+    return pdk.Layer(
+        "GeoJsonLayer",
+        data={"type": "FeatureCollection", "features": features_colored},
+        get_fill_color="properties.fill_color",
+        get_line_color="properties.line_color",
+        line_width_min_pixels=1,
+        pickable=False,
+        stroked=True,
+        filled=True,
+        auto_highlight=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +314,6 @@ def fetch_starlink_tles() -> list[tuple[str, str, str]]:
     """
     Fetch Starlink TLEs from CelesTrak and parse into (name, line1, line2) tuples.
     Cached for TLE_CACHE_TTL seconds so CelesTrak is not hammered on each rerun.
-    Returns an empty list on network failure (UI shows an error).
     """
     try:
         resp = requests.get(CELESTRAK_URL, timeout=20)
@@ -286,7 +349,7 @@ def build_satellites(tle_triples: list[tuple[str, str, str]]) -> list[EarthSatel
         try:
             sats.append(EarthSatellite(l1, l2, name, _TS))
         except Exception:  # noqa: BLE001
-            pass  # malformed TLE — skip silently
+            pass
     return sats
 
 
@@ -297,13 +360,10 @@ def compute_nadirs_at(
     """
     Vectorised nadir computation for all satellites at a single UTC datetime.
 
-    Returns float32 array of shape (N, 2) with columns [latitude, longitude]
-    in decimal degrees.  Invalid propagations yield NaN rows.
+    Returns float32 array of shape (N, 2): columns are [latitude, longitude].
+    Invalid propagations (decayed TLE, bad epoch) yield NaN rows.
 
-    Performance note: ~5 000 Starlink satellites take < 200 ms on a modern CPU
-    because skyfield batches the SGP4 propagation internally when we pass a
-    single Time object and iterate over the list.  A further 10–20 ms is needed
-    for the shapely point-in-polygon loop.
+    Performance: ~5 000 Starlink objects propagate in < 250 ms on a modern CPU.
     """
     t = _TS.from_datetime(dt.replace(tzinfo=timezone.utc))
     lats = np.full(len(satellites), np.nan, dtype=np.float32)
@@ -314,7 +374,7 @@ def compute_nadirs_at(
             lats[i] = float(geo.latitude.degrees)
             lons[i] = float(geo.longitude.degrees)
         except Exception:  # noqa: BLE001
-            pass  # satellite decayed / bad TLE epoch
+            pass
     return np.column_stack([lats, lons])
 
 
@@ -324,10 +384,10 @@ def sats_inside_state(
     dt: datetime,
 ) -> list[int]:
     """
-    Return indices (into `satellites`) whose nadir falls inside `polygon` at `dt`.
+    Return indices of satellites whose nadir falls inside `polygon` at `dt`.
 
-    Uses shapely Point.within() for the point-in-polygon test — correct even
-    for concave / multi-polygon state boundaries (e.g. Hawaii, Michigan).
+    Uses shapely Point.within() — correct for concave/multi-polygon boundaries
+    such as Hawaii (island chain) and Michigan (split by Great Lakes).
     """
     nadirs = compute_nadirs_at(satellites, dt)
     inside: list[int] = []
@@ -338,8 +398,20 @@ def sats_inside_state(
 
 
 def norad_id_from_line1(line1: str) -> str:
-    """Extract NORAD catalog ID from TLE line 1."""
+    """Extract the 5-digit NORAD catalog ID from TLE line 1."""
     return line1[2:7].strip()
+
+
+# ---------------------------------------------------------------------------
+# Timezone helpers
+# ---------------------------------------------------------------------------
+
+
+def _fmt_ct(dt: datetime) -> str:
+    """Format a UTC datetime as a Central Time string with timezone label."""
+    ct = dt.astimezone(CENTRAL_TZ)
+    label = "CDT" if ct.dst() and ct.dst().total_seconds() != 0 else "CST"
+    return ct.strftime(f"%Y-%m-%d %H:%M:%S {label}")
 
 
 # ---------------------------------------------------------------------------
@@ -360,11 +432,10 @@ def csv_path(state: str) -> Path:
 
 
 def init_csv(state: str) -> None:
-    """Create (or overwrite) the CSV file with headers for a new session."""
+    """Create (or overwrite) the session CSV with column headers."""
     p = csv_path(state)
     with p.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
-        writer.writeheader()
+        csv.DictWriter(f, fieldnames=CSV_COLUMNS).writeheader()
 
 
 def append_to_csv(state: str, rows: list[dict]) -> None:
@@ -373,12 +444,11 @@ def append_to_csv(state: str, rows: list[dict]) -> None:
         return
     p = csv_path(state)
     with p.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
-        writer.writerows(rows)
+        csv.DictWriter(f, fieldnames=CSV_COLUMNS).writerows(rows)
 
 
 def load_csv(state: str) -> pd.DataFrame:
-    """Load the session CSV; return empty DataFrame if missing."""
+    """Load the session CSV; return an empty DataFrame if the file is missing."""
     p = csv_path(state)
     if not p.exists():
         return pd.DataFrame(columns=CSV_COLUMNS)
@@ -394,10 +464,7 @@ def load_csv(state: str) -> pd.DataFrame:
 
 
 def generate_report(state: str, start_ts: datetime, stop_ts: datetime) -> str:
-    """
-    Build a Markdown report from the session CSV.
-    Returns a Markdown string.  Handles the zero-capture case.
-    """
+    """Build a Markdown session report.  Handles the zero-capture edge case."""
     df = load_csv(state)
     runtime_sec = (stop_ts - start_ts).total_seconds()
     runtime_hours = runtime_sec / 3600
@@ -407,8 +474,8 @@ def generate_report(state: str, start_ts: datetime, stop_ts: datetime) -> str:
     lines: list[str] = [
         f"# Starlink Over-State Session Report: {state}",
         "",
-        f"**Session start:** {start_ts.strftime('%Y-%m-%d %H:%M:%S UTC')}  ",
-        f"**Session stop:**  {stop_ts.strftime('%Y-%m-%d %H:%M:%S UTC')}  ",
+        f"**Session start:** {_fmt_ct(start_ts)}  ",
+        f"**Session stop:**  {_fmt_ct(stop_ts)}  ",
         f"**Total runtime:** {int(runtime_sec // 60)} min {int(runtime_sec % 60)} sec  ",
         f"**Unique satellites tracked:** {total}  ",
         f"**Average satellites per hour:** {avg_per_hour}  ",
@@ -421,13 +488,18 @@ def generate_report(state: str, start_ts: datetime, stop_ts: datetime) -> str:
         lines += [
             "## Captured Passes",
             "",
-            "| Satellite Name | NORAD ID | Entry Timestamp (UTC) | Entry Lat | Entry Lon |",
+            "| Satellite Name | NORAD ID | Entry Timestamp (CT) | Entry Lat | Entry Lon |",
             "|---|---|---|---|---|",
         ]
         for _, row in df.iterrows():
+            try:
+                entry_dt = datetime.fromisoformat(row["Entry Timestamp (UTC ISO-8601)"])
+                entry_display = _fmt_ct(entry_dt)
+            except Exception:  # noqa: BLE001
+                entry_display = row["Entry Timestamp (UTC ISO-8601)"]
             lines.append(
                 f"| {row['Satellite Name']} | {row['NORAD ID']} "
-                f"| {row['Entry Timestamp (UTC ISO-8601)']} "
+                f"| {entry_display} "
                 f"| {row['Entry Latitude']:.4f} | {row['Entry Longitude']:.4f} |"
             )
 
@@ -435,7 +507,7 @@ def generate_report(state: str, start_ts: datetime, stop_ts: datetime) -> str:
 
 
 def save_report(state: str, md: str, stop_ts: datetime) -> Path:
-    """Write the Markdown report to disk and return the path."""
+    """Write the Markdown report to disk; return the path."""
     ts_str = stop_ts.strftime("%Y%m%d_%H%M%S")
     p = Path(f"{state.replace(' ', '_')}_session_report_{ts_str}.md")
     p.write_text(md, encoding="utf-8")
@@ -448,10 +520,13 @@ def save_report(state: str, md: str, stop_ts: datetime) -> Path:
 
 
 def _status_badge(mode: TrackingMode) -> str:
-    labels = {"idle": "● IDLE", "tracking": "▶ TRACKING", "paused": "⏸ PAUSED", "stopped": "■ STOPPED"}
-    return (
-        f'<span class="status-badge status-{mode}">{labels.get(mode, mode)}</span>'
-    )
+    labels = {
+        "idle": "● IDLE",
+        "tracking": "▶ TRACKING",
+        "paused": "⏸ PAUSED",
+        "stopped": "■ STOPPED",
+    }
+    return f'<span class="status-badge status-{mode}">{labels.get(mode, mode)}</span>'
 
 
 def _metric_card(value: str, label: str) -> str:
@@ -481,8 +556,12 @@ def render_header() -> None:
     st.markdown("---")
 
 
-def render_controls(geometries: dict, satellites: list[EarthSatellite]) -> None:
-    """Render state selector, control buttons, and live idle metric."""
+def render_controls(
+    geometries: dict,
+    satellites: list[EarthSatellite],
+    geojson_raw: dict,
+) -> None:
+    """Render state selector, control buttons, idle metric, and idle map."""
     mode: TrackingMode = st.session_state.mode
 
     col_sel, col_b1, col_b2, col_b3 = st.columns([3, 1, 1, 1])
@@ -520,21 +599,57 @@ def render_controls(geometries: dict, satellites: list[EarthSatellite]) -> None:
             if st.button("■ Stop", use_container_width=True):
                 _do_stop()
 
-    # Idle live metric
+    # ---- Idle: live metric + state-highlight map ----
     if mode == "idle":
-        st.markdown("")
         state = st.session_state.selected_state
         polygon = geometries.get(state)
+
+        # Live satellite count
         if polygon and satellites:
             now = datetime.now(timezone.utc)
-            inside_idx = sats_inside_state(satellites, polygon, now)
-            count = len(inside_idx)
+            count = len(sats_inside_state(satellites, polygon, now))
         else:
             count = "—"
+
+        st.markdown("")
         st.markdown(
             _metric_card(str(count), f"Starlink Satellites Currently Above {state}"),
             unsafe_allow_html=True,
         )
+        st.markdown("")
+
+        # Map: all 50 states with selected state highlighted.
+        # key= forces pydeck to re-centre whenever the state changes.
+        _render_idle_map(geojson_raw, state)
+
+
+def _render_idle_map(geojson_raw: dict, selected_state: str) -> None:
+    """
+    Render the always-visible USA map on the idle screen.
+
+    Uses Carto dark tiles (no Mapbox token required) with a GeoJsonLayer
+    that highlights the selected state in blue and mutes all others.
+    Viewport re-centres on the selected state.
+    """
+    lat_c, lon_c, zoom = STATE_VIEWPORTS.get(selected_state, (39.5, -98.35, 4))
+    # Zoom out slightly on the idle view so the surrounding context is visible
+    idle_zoom = max(zoom - 1, 3)
+
+    geo_layer = build_state_geojson_layer(geojson_raw, selected_state)
+    view = pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=idle_zoom, pitch=0)
+
+    st.pydeck_chart(
+        pdk.Deck(
+            layers=[geo_layer],
+            initial_view_state=view,
+            map_provider="carto",
+            map_style="dark",
+            tooltip=False,
+        ),
+        use_container_width=True,
+        height=420,
+        key=f"idle_map_{selected_state}",  # re-renders (and re-centres) on state change
+    )
 
 
 def _begin_session() -> None:
@@ -550,7 +665,7 @@ def _begin_session() -> None:
 
 
 def _do_stop() -> None:
-    """Stop tracking, generate report, clear active cache."""
+    """Stop tracking, generate the report, persist to disk."""
     stop_ts = datetime.now(timezone.utc)
     state = st.session_state.selected_state
     start_ts: datetime = st.session_state.start_timestamp
@@ -565,44 +680,60 @@ def _do_stop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Time-travel slider
+# Time-travel slider  (Central Time display, UTC internals)
 # ---------------------------------------------------------------------------
 
 
 def render_slider() -> None:
-    """Render the slider when mode is not idle."""
+    """
+    Render the time-travel slider when mode is not idle.
+
+    The slider operates on Unix timestamps (seconds) internally so that
+    filtering math stays correct in UTC.  All displayed strings are
+    converted to America/Chicago (CST/CDT) for the Minnesota user.
+    """
     mode: TrackingMode = st.session_state.mode
     if mode == "idle":
         return
 
     start: datetime = st.session_state.start_timestamp
     end_raw = st.session_state.last_log_timestamp or start
-
-    # Clamp: end must be strictly after start for the slider to make sense
     end = max(end_raw, start)
 
-    # Convert to timestamps (seconds) for the slider
     start_ts = int(start.timestamp())
     end_ts = int(end.timestamp())
-
     if start_ts == end_ts:
-        end_ts = start_ts + 1  # avoid degenerate slider
+        end_ts = start_ts + 1  # avoid degenerate single-point slider
 
     current_val: datetime | None = st.session_state.slider_value
     current_ts = int(current_val.timestamp()) if current_val else end_ts
     current_ts = max(start_ts, min(end_ts, current_ts))
 
+    # Build readable tick labels in Central Time
+    start_ct = _fmt_ct(datetime.fromtimestamp(start_ts, tz=timezone.utc))
+    end_ct   = _fmt_ct(datetime.fromtimestamp(end_ts,   tz=timezone.utc))
+
+    st.markdown(
+        f"<div style='font-size:0.78rem;color:#8b949e;margin-bottom:2px'>"
+        f"⏱ Time-travel slider &nbsp;·&nbsp; "
+        f"<span style='color:#58a6ff'>{start_ct}</span> → "
+        f"<span style='color:#58a6ff'>{end_ct}</span>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
     chosen_ts = st.slider(
-        "⏱ Time-travel slider (UTC)",
+        "Time-travel slider",
         min_value=start_ts,
         max_value=end_ts,
         value=current_ts,
         format="",
-        label_visibility="visible",
+        label_visibility="collapsed",
     )
-    chosen_dt = datetime.fromtimestamp(chosen_ts, tz=timezone.utc)
-    st.caption(f"Selected: {chosen_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}")
-    st.session_state.slider_value = chosen_dt
+
+    chosen_utc = datetime.fromtimestamp(chosen_ts, tz=timezone.utc)
+    st.caption(f"Selected: {_fmt_ct(chosen_utc)}")
+    st.session_state.slider_value = chosen_utc
 
 
 # ---------------------------------------------------------------------------
@@ -615,19 +746,16 @@ def live_dashboard(
     geometries: dict,
     satellites: list[EarthSatellite],
     tle_triples: list[tuple[str, str, str]],
+    geojson_raw: dict,
 ) -> None:
     """
-    Auto-refreshing fragment that handles:
-    - Detecting new satellite passes and logging them
-    - Rendering the live count metric, data table, and map
+    Auto-refreshing fragment: detect passes, update metrics, render map + table.
 
-    Fragment fires every REFRESH_INTERVAL while the component is rendered.
-    When mode is paused/stopped, the fragment still renders (for the table/map)
-    but skips new detections and does not trigger CSV writes.
+    Fires every REFRESH_INTERVAL while rendered.  When mode is paused/stopped,
+    detection and CSV writes are skipped but the map/table still render.
 
-    Using @st.fragment avoids blocking the rest of the UI (buttons, slider)
-    during the propagation loop and prevents race conditions that would occur
-    with a background thread writing to the CSV concurrently with reads.
+    @st.fragment is used (not a background thread) to keep all file I/O
+    synchronous and avoid CSV write races.
     """
     mode: TrackingMode = st.session_state.mode
     state: str = st.session_state.selected_state
@@ -639,7 +767,7 @@ def live_dashboard(
 
     now = datetime.now(timezone.utc)
 
-    # --- Detect & log new passes (only while actively tracking) ---
+    # ---- Detect & log new passes (tracking only) ----
     if mode == "tracking" and satellites:
         known_norad = {row["NORAD ID"] for row in st.session_state.session_log}
         inside_idx = sats_inside_state(satellites, polygon, now)
@@ -650,7 +778,7 @@ def live_dashboard(
             sat = satellites[i]
             norad = norad_id_from_line1(tle_triples[i][1])
             if norad in known_norad:
-                continue  # already logged this session (by design, re-entries are not re-logged)
+                continue  # re-entries not re-logged by design
             lat, lon = float(nadirs[i][0]), float(nadirs[i][1])
             row = {
                 "Satellite Name": sat.name,
@@ -667,11 +795,12 @@ def live_dashboard(
             append_to_csv(state, new_rows)
             st.session_state.last_log_timestamp = now
 
-    # --- Current live count metric ---
-    if mode == "tracking" and satellites:
-        live_count = len(sats_inside_state(satellites, polygon, now))
-    else:
-        live_count = "—"
+    # ---- Metrics ----
+    live_count = (
+        len(sats_inside_state(satellites, polygon, now))
+        if mode == "tracking" and satellites
+        else "—"
+    )
 
     mc1, mc2, mc3 = st.columns(3)
     with mc1:
@@ -680,70 +809,59 @@ def live_dashboard(
             unsafe_allow_html=True,
         )
     with mc2:
-        total_logged = len(st.session_state.session_log)
         st.markdown(
-            _metric_card(str(total_logged), "Unique Passes Logged"),
+            _metric_card(str(len(st.session_state.session_log)), "Unique Passes Logged"),
             unsafe_allow_html=True,
         )
     with mc3:
         start_ts: datetime = st.session_state.start_timestamp or now
         elapsed_sec = int((now - start_ts).total_seconds())
-        elapsed_str = f"{elapsed_sec // 60}m {elapsed_sec % 60}s"
         st.markdown(
-            _metric_card(elapsed_str, "Session Duration"),
+            _metric_card(f"{elapsed_sec // 60}m {elapsed_sec % 60}s", "Session Duration"),
             unsafe_allow_html=True,
         )
 
     st.markdown("")
 
-    # --- Slider-filtered table and map ---
-    slider_dt: datetime | None = st.session_state.slider_value
-    if slider_dt is None:
-        slider_dt = now
+    # ---- Slider-filtered table & map ----
+    slider_dt: datetime = st.session_state.slider_value or now
 
     log = st.session_state.session_log
     if not log:
         st.info("No satellites detected yet — keep watching!")
+        # Still render the map (with state highlight only, no scatter points)
+        _render_tracking_map([], state, geojson_raw, mode)
         return
 
     df = pd.DataFrame(log)
     df["Entry Timestamp (UTC ISO-8601)"] = pd.to_datetime(
         df["Entry Timestamp (UTC ISO-8601)"], utc=True
     )
-
-    # Filter: only rows whose entry timestamp ≤ slider time
     df_filtered = df[df["Entry Timestamp (UTC ISO-8601)"] <= slider_dt].copy()
 
     if df_filtered.empty:
         st.info("No passes recorded up to the selected slider time.")
+        _render_tracking_map([], state, geojson_raw, mode)
         return
 
-    # --- Recompute nadir at slider_dt for color coding ---
-    # Build a subset of satellites matching logged NORAD IDs
+    # ---- Recompute nadir at slider_dt for per-satellite color coding ----
     norad_to_idx: dict[str, int] = {
         norad_id_from_line1(tle_triples[i][1]): i
         for i in range(len(tle_triples))
     }
 
     filtered_norad = df_filtered["NORAD ID"].astype(str).tolist()
-
-    # Build per-row recomputed position and inside flag.
-    # We propagate each unique NORAD once, then fan out to rows.
-    unique_norads = list(dict.fromkeys(filtered_norad))  # preserve order, dedupe
-    unique_sats = [satellites[norad_to_idx[n]] for n in unique_norads if n in norad_to_idx]
+    unique_norads = list(dict.fromkeys(filtered_norad))
     resolvable = [n for n in unique_norads if n in norad_to_idx]
+    unique_sats = [satellites[norad_to_idx[n]] for n in resolvable]
 
+    norad_to_result: dict[str, tuple[float, float, bool]] = {}
     if unique_sats:
         unique_nadirs = compute_nadirs_at(unique_sats, slider_dt)
-        norad_to_result: dict[str, tuple[float, float, bool]] = {}
         for k, norad in enumerate(resolvable):
             lat, lon = float(unique_nadirs[k, 0]), float(unique_nadirs[k, 1])
-            if math.isnan(lat):
-                norad_to_result[norad] = (float("nan"), float("nan"), False)
-            else:
-                norad_to_result[norad] = (lat, lon, Point(lon, lat).within(polygon))
-    else:
-        norad_to_result = {}
+            inside = (not math.isnan(lat)) and Point(lon, lat).within(polygon)
+            norad_to_result[norad] = (lat, lon, inside)
 
     df_map = df_filtered.copy().reset_index(drop=True)
     df_map["map_lat"] = df_map["Entry Latitude"]
@@ -758,64 +876,118 @@ def live_dashboard(
                 df_map.at[j, "map_lat"] = lat
                 df_map.at[j, "map_lon"] = lon
 
-    # GREEN = inside at slider time, RED = outside
     df_map["color"] = df_map["inside"].apply(
-        lambda x: [63, 185, 80, 220] if x else [248, 81, 73, 200]
+        lambda x: [63, 185, 80, 230] if x else [248, 81, 73, 210]
     )
-    df_map["radius"] = 35000  # metres — visible at state zoom level
+    df_map["radius"] = 35000
 
-    # --- Map ---
-    lat_c, lon_c, zoom = STATE_VIEWPORTS.get(state, (39.5, -98.35, 4))
-    scatter_layer = pdk.Layer(
-        "ScatterplotLayer",
-        data=df_map,
-        get_position=["map_lon", "map_lat"],
-        get_fill_color="color",
-        get_radius="radius",
-        pickable=True,
-        opacity=0.85,
-        stroked=True,
-        get_line_color=[255, 255, 255, 60],
-        line_width_min_pixels=1,
-    )
-    view = pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=zoom, pitch=0)
-    tooltip = {
-        "html": "<b>{Satellite Name}</b><br/>NORAD: {NORAD ID}<br/>"
-                "Lat: {map_lat:.4f} Lon: {map_lon:.4f}",
-        "style": {"backgroundColor": "#161b22", "color": "#e6edf3", "fontSize": "12px"},
-    }
-    st.pydeck_chart(
-        pdk.Deck(
-            layers=[scatter_layer],
-            initial_view_state=view,
-            tooltip=tooltip,
-            map_style="mapbox://styles/mapbox/dark-v11",
-        ),
-        use_container_width=True,
-        height=480,
-    )
+    _render_tracking_map(df_map, state, geojson_raw, mode)
 
-    # Legend
-    st.markdown(
-        "🟢 **Inside state boundary** at slider time &nbsp;&nbsp; "
-        "🔴 **Outside state boundary** at slider time",
-        unsafe_allow_html=True,
-    )
-
-    # --- Data table ---
+    # ---- Data table ----
     st.markdown("#### Logged Passes (filtered by slider)")
     display_df = df_filtered[
         ["Satellite Name", "NORAD ID", "Entry Timestamp (UTC ISO-8601)",
          "Entry Latitude", "Entry Longitude"]
     ].copy()
-    display_df["Entry Timestamp (UTC ISO-8601)"] = display_df[
-        "Entry Timestamp (UTC ISO-8601)"
-    ].dt.strftime("%Y-%m-%d %H:%M:%S UTC")
-    st.dataframe(
-        display_df,
+
+    # Display entry timestamps in Central Time
+    display_df["Entry Timestamp (CT)"] = display_df["Entry Timestamp (UTC ISO-8601)"].apply(
+        lambda ts: _fmt_ct(ts.to_pydatetime())
+    )
+    display_df = display_df.drop(columns=["Entry Timestamp (UTC ISO-8601)"])
+
+    st.dataframe(display_df, use_container_width=True, hide_index=True, height=220)
+
+
+def _render_tracking_map(
+    df_map,          # pd.DataFrame or empty list
+    state: str,
+    geojson_raw: dict,
+    mode: TrackingMode,
+) -> None:
+    """
+    Render the tracking-mode map.
+
+    Base map:
+      • tracking  → ESRI World Imagery satellite tiles (no token needed)
+      • paused / stopped → Carto dark tiles
+
+    Layers (bottom to top):
+      1. Satellite TileLayer base (tracking only; replaces map_style)
+      2. GeoJsonLayer  — state boundary highlight
+      3. ScatterplotLayer — satellite nadir dots (green=inside, red=outside)
+    """
+    lat_c, lon_c, zoom = STATE_VIEWPORTS.get(state, (39.5, -98.35, 4))
+    view = pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=zoom, pitch=0)
+
+    geo_layer = build_state_geojson_layer(geojson_raw, state)
+    layers: list[pdk.Layer] = []
+
+    if mode == "tracking":
+        # ESRI satellite tile base — rendered as a pydeck layer so we can use
+        # map_style=None (blank canvas) and avoid any Mapbox token requirement.
+        sat_tile_layer = pdk.Layer(
+            "TileLayer",
+            data=ESRI_SAT_TILE,
+            min_zoom=0,
+            max_zoom=19,
+            tile_size=256,
+        )
+        layers.append(sat_tile_layer)
+        map_provider = None
+        map_style = None
+    else:
+        map_provider = "carto"
+        map_style = "dark"
+
+    layers.append(geo_layer)
+
+    if isinstance(df_map, pd.DataFrame) and not df_map.empty:
+        scatter_layer = pdk.Layer(
+            "ScatterplotLayer",
+            data=df_map,
+            get_position=["map_lon", "map_lat"],
+            get_fill_color="color",
+            get_radius="radius",
+            pickable=True,
+            opacity=0.9,
+            stroked=True,
+            get_line_color=[255, 255, 255, 80],
+            line_width_min_pixels=1,
+        )
+        layers.append(scatter_layer)
+
+    tooltip = {
+        "html": "<b>{Satellite Name}</b><br/>NORAD: {NORAD ID}<br/>"
+                "Lat: {map_lat:.4f}  Lon: {map_lon:.4f}",
+        "style": {
+            "backgroundColor": "#161b22",
+            "color": "#e6edf3",
+            "fontSize": "12px",
+            "padding": "6px 10px",
+        },
+    }
+
+    deck_kwargs: dict = dict(
+        layers=layers,
+        initial_view_state=view,
+        tooltip=tooltip,
+    )
+    if map_provider:
+        deck_kwargs["map_provider"] = map_provider
+    if map_style is not None:
+        deck_kwargs["map_style"] = map_style
+
+    st.pydeck_chart(
+        pdk.Deck(**deck_kwargs),
         use_container_width=True,
-        hide_index=True,
-        height=220,
+        height=500,
+    )
+
+    st.markdown(
+        "🟢 **Inside state boundary** at slider time &nbsp;&nbsp; "
+        "🔴 **Outside state boundary** at slider time",
+        unsafe_allow_html=True,
     )
 
 
@@ -850,15 +1022,15 @@ def render_report() -> None:
 
 
 def main() -> None:
+    # load_state_geometries must run first — it writes the disk cache that
+    # load_geojson_raw() reads.
     geometries = load_state_geometries()
+    geojson_raw = load_geojson_raw()
     tle_triples = fetch_starlink_tles()
-
-    # Build EarthSatellite list (cached via @st.cache_data on fetch; building
-    # satellite objects is fast ~0.5 s for 6 000 objects so we do it each run)
     satellites: list[EarthSatellite] = build_satellites(tle_triples) if tle_triples else []
 
     render_header()
-    render_controls(geometries, satellites)
+    render_controls(geometries, satellites, geojson_raw)
 
     mode: TrackingMode = st.session_state.mode
 
@@ -868,7 +1040,7 @@ def main() -> None:
         st.markdown("")
 
     if mode in ("tracking", "paused", "stopped") and st.session_state.start_timestamp:
-        live_dashboard(geometries, satellites, tle_triples)
+        live_dashboard(geometries, satellites, tle_triples, geojson_raw)
 
     render_report()
 
