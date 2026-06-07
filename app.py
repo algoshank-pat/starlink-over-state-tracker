@@ -219,11 +219,6 @@ st.markdown(
     div[data-testid="stButton"] > button {
         border-radius: 6px; font-weight: 600; font-size: 0.85rem;
     }
-    /* Hide raw Unix-timestamp tick labels on the time-travel slider */
-    div[data-testid="stSlider"] [data-testid="stTickBarMin"],
-    div[data-testid="stSlider"] [data-testid="stTickBarMax"] {
-        display: none !important;
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -242,7 +237,6 @@ def _init_state() -> None:
         "start_timestamp": None,
         "last_log_timestamp": None,
         "session_log": [],
-        "slider_value": None,
         "report_md": None,
     }
     for k, v in defaults.items():
@@ -874,25 +868,27 @@ def render_controls(
         )
         st.markdown("")
 
-        # Map: all 50 states with selected state highlighted.
+        # Map: all 50 states with selected state highlighted + live sat dots.
         # key= forces pydeck to re-centre whenever the state changes.
-        _render_idle_map(geojson_raw, state)
+        _render_idle_map(geojson_raw, state, geometries, satellites, tle_triples)
 
 
-def _render_idle_map(geojson_raw: dict, selected_state: str) -> None:
+def _render_idle_map(
+    geojson_raw: dict,
+    selected_state: str,
+    geometries: dict,
+    satellites: list,
+    tle_triples: list,
+) -> None:
     """
-    Render the always-visible USA map on the idle screen.
-
-    Layers (bottom to top):
-      1. Carto dark base tiles (no token required)
-      2. GeoJsonLayer  — state fills + borders; selected state highlighted blue
-      3. TextLayer     — state name labels at each polygon centroid
-      4. ScatterplotLayer + TextLayer — MN city markers (always shown)
-
-    key= forces pydeck to re-centre on the selected state whenever it changes.
+    Render the idle USA map with:
+      1. Carto dark base tiles
+      2. GeoJsonLayer  — state fills; selected state highlighted blue
+      3. TextLayer     — state name labels
+      4. ScatterplotLayer — white dots for live satellites over the selected state
     """
     lat_c, lon_c, zoom = STATE_VIEWPORTS.get(selected_state, (39.5, -98.35, 4))
-    idle_zoom = max(zoom - 1, 3)   # zoom out slightly for surrounding context
+    idle_zoom = max(zoom - 1, 3)
 
     centroids = compute_state_centroids()
     layers: list[pdk.Layer] = [
@@ -900,13 +896,50 @@ def _render_idle_map(geojson_raw: dict, selected_state: str) -> None:
         build_state_label_layer(centroids, selected_state),
     ]
 
+    # White dots for satellites currently over the selected state
+    if satellites:
+        now = datetime.now(timezone.utc)
+        state_polygon = geometries.get(selected_state)
+        if state_polygon:
+            all_nadirs = compute_nadirs_at(satellites, now)
+            idle_sat_rows = []
+            for i, (lat, lon) in enumerate(all_nadirs):
+                if math.isnan(lat):
+                    continue
+                if Point(lon, lat).within(state_polygon):
+                    idle_sat_rows.append({
+                        "Satellite Name": satellites[i].name,
+                        "NORAD ID": norad_id_from_line1(tle_triples[i][1]),
+                        "map_lat": round(float(lat), 5),
+                        "map_lon": round(float(lon), 5),
+                    })
+            if idle_sat_rows:
+                layers.append(pdk.Layer(
+                    "ScatterplotLayer",
+                    data=idle_sat_rows,
+                    get_position=["map_lon", "map_lat"],
+                    get_fill_color=[255, 255, 255, 220],
+                    get_radius=36000,
+                    pickable=True,
+                    opacity=0.9,
+                    stroked=True,
+                    get_line_color=[200, 200, 200, 160],
+                    line_width_min_pixels=1,
+                ))
+
+    tooltip = {
+        "html": "<b>{Satellite Name}</b><br/>NORAD: {NORAD ID}",
+        "style": {"backgroundColor": "#1c2333", "color": "#e6edf3",
+                  "fontSize": "12px", "padding": "6px 10px"},
+    }
+
     st.pydeck_chart(
         pdk.Deck(
             layers=layers,
             initial_view_state=pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=idle_zoom, pitch=0),
             map_provider="carto",
             map_style="dark",
-            tooltip=False,
+            tooltip=tooltip,
         ),
         use_container_width=True,
         height=440,
@@ -919,7 +952,6 @@ def _begin_session() -> None:
     st.session_state.start_timestamp = datetime.now(timezone.utc)
     st.session_state.last_log_timestamp = st.session_state.start_timestamp
     st.session_state.session_log = []
-    st.session_state.slider_value = st.session_state.start_timestamp
     st.session_state.report_md = None
     init_csv(st.session_state.selected_state)
     _transition("tracking")
@@ -939,63 +971,6 @@ def _do_stop() -> None:
 
     _transition("stopped")
     st.rerun()
-
-
-# ---------------------------------------------------------------------------
-# Time-travel slider  (Central Time display, UTC internals)
-# ---------------------------------------------------------------------------
-
-
-def render_slider() -> None:
-    """
-    Render the time-travel slider when mode is not idle.
-
-    The slider operates on Unix timestamps (seconds) internally so that
-    filtering math stays correct in UTC.  All displayed strings are
-    converted to America/Chicago (CST/CDT) for the Minnesota user.
-    """
-    mode: TrackingMode = st.session_state.mode
-    if mode == "idle":
-        return
-
-    start: datetime = st.session_state.start_timestamp
-    end_raw = st.session_state.last_log_timestamp or start
-    end = max(end_raw, start)
-
-    start_ts = int(start.timestamp())
-    end_ts = int(end.timestamp())
-    if start_ts == end_ts:
-        end_ts = start_ts + 1  # avoid degenerate single-point slider
-
-    current_val: datetime | None = st.session_state.slider_value
-    current_ts = int(current_val.timestamp()) if current_val else end_ts
-    current_ts = max(start_ts, min(end_ts, current_ts))
-
-    # Build readable tick labels in Central Time
-    start_ct = _fmt_ct(datetime.fromtimestamp(start_ts, tz=timezone.utc))
-    end_ct   = _fmt_ct(datetime.fromtimestamp(end_ts,   tz=timezone.utc))
-
-    st.markdown(
-        f"<div style='font-size:0.78rem;color:#8b949e;margin-bottom:2px'>"
-        f"⏱ Time-travel slider &nbsp;·&nbsp; "
-        f"<span style='color:#58a6ff'>{start_ct}</span> → "
-        f"<span style='color:#58a6ff'>{end_ct}</span>"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-
-    chosen_ts = st.slider(
-        "Time-travel slider",
-        min_value=start_ts,
-        max_value=end_ts,
-        value=current_ts,
-        format="",
-        label_visibility="collapsed",
-    )
-
-    chosen_utc = datetime.fromtimestamp(chosen_ts, tz=timezone.utc)
-    st.caption(f"Selected: {_fmt_ct(chosen_utc)}")
-    st.session_state.slider_value = chosen_utc
 
 
 # ---------------------------------------------------------------------------
@@ -1085,15 +1060,13 @@ def live_dashboard(
 
     st.markdown("")
 
-    # ---- Regional satellite map at slider_dt ----
-    slider_dt: datetime = st.session_state.slider_value or now
-
+    # ---- Regional satellite map (live, always at current time) ----
     regional_polygon = get_regional_polygon(geometries)
     logged_norads: set[str] = {row["NORAD ID"] for row in st.session_state.session_log}
 
     df_map, df_over_state = _build_regional_sat_df(
         satellites, tle_triples, geometries, state,
-        regional_polygon, slider_dt, logged_norads,
+        regional_polygon, now, logged_norads,
     )
 
     _render_tracking_map(df_map, state, geojson_raw, mode)
@@ -1101,7 +1074,7 @@ def live_dashboard(
     # ---- Live satellites currently above selected state (purple) ----
     st.markdown(f"#### 🟣 Live Satellites Above {state}")
     if df_over_state.empty:
-        st.info(f"No Starlink satellites directly over {state} at the selected time.")
+        st.info(f"No Starlink satellites directly over {state} right now.")
     else:
         st.dataframe(
             df_over_state,
@@ -1110,7 +1083,7 @@ def live_dashboard(
             height=min(60 + len(df_over_state) * 35, 300),
         )
 
-    # ---- Satellites that passed through this session ----
+    # ---- Satellites that passed through this session (all, real-time) ----
     st.markdown(f"#### 🟢 Satellites That Passed Through {state} This Session")
     log = st.session_state.session_log
     if not log:
@@ -1121,16 +1094,8 @@ def live_dashboard(
     df["Entry Timestamp (UTC ISO-8601)"] = pd.to_datetime(
         df["Entry Timestamp (UTC ISO-8601)"], utc=True
     )
-    df_filtered = df[df["Entry Timestamp (UTC ISO-8601)"] <= slider_dt].copy()
-
-    if df_filtered.empty:
-        st.info("No passes recorded up to the selected slider time.")
-        return
-
-    display_df = df_filtered[
-        ["Satellite Name", "NORAD ID", "Entry Timestamp (UTC ISO-8601)",
-         "Entry Latitude", "Entry Longitude"]
-    ].copy()
+    display_df = df[["Satellite Name", "NORAD ID", "Entry Timestamp (UTC ISO-8601)",
+                     "Entry Latitude", "Entry Longitude"]].copy()
     display_df["Entry Timestamp (CT)"] = display_df["Entry Timestamp (UTC ISO-8601)"].apply(
         lambda ts: _fmt_ct(ts.to_pydatetime())
     )
@@ -1309,7 +1274,6 @@ def render_report() -> None:
     if st.button("🔄 New Session", type="primary"):
         _transition("idle")
         st.session_state.session_log = []
-        st.session_state.slider_value = None
         st.session_state.start_timestamp = None
         st.session_state.last_log_timestamp = None
         st.rerun()
@@ -1446,11 +1410,6 @@ def main() -> None:
     render_controls(geometries, satellites, geojson_raw)
 
     mode: TrackingMode = st.session_state.mode
-
-    if mode != "idle":
-        st.markdown("")
-        render_slider()
-        st.markdown("")
 
     if mode in ("tracking", "paused", "stopped") and st.session_state.start_timestamp:
         live_dashboard(geometries, satellites, tle_triples, geojson_raw)
