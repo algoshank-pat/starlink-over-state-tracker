@@ -165,6 +165,11 @@ st.markdown(
     div[data-testid="stButton"] > button {
         border-radius: 6px; font-weight: 600; font-size: 0.85rem;
     }
+    /* Hide raw Unix-timestamp tick labels on the time-travel slider */
+    div[data-testid="stSlider"] [data-testid="stTickBarMin"],
+    div[data-testid="stSlider"] [data-testid="stTickBarMax"] {
+        display: none !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -314,16 +319,39 @@ def fetch_starlink_tles() -> list[tuple[str, str, str]]:
     """
     Fetch Starlink TLEs from CelesTrak and parse into (name, line1, line2) tuples.
     Cached for TLE_CACHE_TTL seconds so CelesTrak is not hammered on each rerun.
-    """
-    headers = {"User-Agent": "Mozilla/5.0 (Starlink-Tracker/1.0; +https://github.com)"}
-    try:
-        resp = requests.get(CELESTRAK_URL, timeout=20, headers=headers)
-        resp.raise_for_status()
-        lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Could not fetch TLEs: {exc}")
-        return []
 
+    Raises on network/HTTP failure so that @st.cache_data does NOT cache the
+    error — the next rerun will retry the request instead of returning a stale [].
+    """
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/plain,*/*",
+    }
+    # Try the primary GP endpoint, then fall back to the legacy .txt URL
+    urls = [
+        CELESTRAK_URL,
+        "https://celestrak.org/NORAD/elements/starlink.txt",
+    ]
+    last_exc: Exception | None = None
+    text: str | None = None
+    for url in urls:
+        try:
+            resp = requests.get(url, timeout=20, headers=headers)
+            resp.raise_for_status()
+            text = resp.text
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+
+    if text is None:
+        # Raising (not returning) keeps the result uncached so the next run retries
+        raise RuntimeError(f"Could not fetch TLEs: {last_exc}")
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     triples: list[tuple[str, str, str]] = []
     i = 0
     while i + 2 < len(lines):
@@ -1027,7 +1055,11 @@ def main() -> None:
     # load_geojson_raw() reads.
     geometries = load_state_geometries()
     geojson_raw = load_geojson_raw()
-    tle_triples = fetch_starlink_tles()
+    try:
+        tle_triples = fetch_starlink_tles()
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"Could not fetch TLEs: {exc}")
+        tle_triples = []
     satellites: list[EarthSatellite] = build_satellites(tle_triples) if tle_triples else []
 
     render_header()
