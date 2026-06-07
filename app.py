@@ -226,8 +226,60 @@ STATE_VIEWPORTS: dict[str, tuple[float, float, int]] = {
     "Wyoming": (43.0, -107.6, 6),
 }
 
-# States whose satellites are shown on the tracking map (selected state + immediate MN neighbors)
-REGIONAL_STATES = {"Minnesota", "Wisconsin", "South Dakota", "North Dakota", "Iowa"}
+# Neighboring states for each US state (land borders only).
+# Used to determine which states get medium-blue highlighting and orange satellite dots.
+STATE_NEIGHBORS: dict[str, set[str]] = {
+    "Alabama":        {"Florida", "Georgia", "Mississippi", "Tennessee"},
+    "Alaska":         set(),
+    "Arizona":        {"California", "Colorado", "Nevada", "New Mexico", "Utah"},
+    "Arkansas":       {"Louisiana", "Mississippi", "Missouri", "Oklahoma", "Tennessee", "Texas"},
+    "California":     {"Arizona", "Nevada", "Oregon"},
+    "Colorado":       {"Arizona", "Kansas", "Nebraska", "New Mexico", "Oklahoma", "Utah", "Wyoming"},
+    "Connecticut":    {"Massachusetts", "New York", "Rhode Island"},
+    "Delaware":       {"Maryland", "New Jersey", "Pennsylvania"},
+    "Florida":        {"Alabama", "Georgia"},
+    "Georgia":        {"Alabama", "Florida", "North Carolina", "South Carolina", "Tennessee"},
+    "Hawaii":         set(),
+    "Idaho":          {"Montana", "Nevada", "Oregon", "Utah", "Washington", "Wyoming"},
+    "Illinois":       {"Indiana", "Iowa", "Kentucky", "Missouri", "Wisconsin"},
+    "Indiana":        {"Illinois", "Kentucky", "Michigan", "Ohio"},
+    "Iowa":           {"Illinois", "Minnesota", "Missouri", "Nebraska", "South Dakota", "Wisconsin"},
+    "Kansas":         {"Colorado", "Missouri", "Nebraska", "Oklahoma"},
+    "Kentucky":       {"Illinois", "Indiana", "Missouri", "Ohio", "Tennessee", "Virginia", "West Virginia"},
+    "Louisiana":      {"Arkansas", "Mississippi", "Texas"},
+    "Maine":          {"New Hampshire"},
+    "Maryland":       {"Delaware", "Pennsylvania", "Virginia", "West Virginia"},
+    "Massachusetts":  {"Connecticut", "New Hampshire", "New York", "Rhode Island", "Vermont"},
+    "Michigan":       {"Indiana", "Ohio", "Wisconsin"},
+    "Minnesota":      {"Iowa", "North Dakota", "South Dakota", "Wisconsin"},
+    "Mississippi":    {"Alabama", "Arkansas", "Louisiana", "Tennessee"},
+    "Missouri":       {"Arkansas", "Illinois", "Iowa", "Kansas", "Kentucky", "Nebraska", "Oklahoma", "Tennessee"},
+    "Montana":        {"Idaho", "North Dakota", "South Dakota", "Wyoming"},
+    "Nebraska":       {"Colorado", "Iowa", "Kansas", "Missouri", "South Dakota", "Wyoming"},
+    "Nevada":         {"Arizona", "California", "Idaho", "Oregon", "Utah"},
+    "New Hampshire":  {"Maine", "Massachusetts", "Vermont"},
+    "New Jersey":     {"Delaware", "New York", "Pennsylvania"},
+    "New Mexico":     {"Arizona", "Colorado", "Oklahoma", "Texas", "Utah"},
+    "New York":       {"Connecticut", "Massachusetts", "New Jersey", "Pennsylvania", "Vermont"},
+    "North Carolina": {"Georgia", "South Carolina", "Tennessee", "Virginia"},
+    "North Dakota":   {"Minnesota", "Montana", "South Dakota"},
+    "Ohio":           {"Indiana", "Kentucky", "Michigan", "Pennsylvania", "West Virginia"},
+    "Oklahoma":       {"Arkansas", "Colorado", "Kansas", "Missouri", "New Mexico", "Texas"},
+    "Oregon":         {"California", "Idaho", "Nevada", "Washington"},
+    "Pennsylvania":   {"Delaware", "Maryland", "New Jersey", "New York", "Ohio", "West Virginia"},
+    "Rhode Island":   {"Connecticut", "Massachusetts"},
+    "South Carolina": {"Georgia", "North Carolina"},
+    "South Dakota":   {"Iowa", "Minnesota", "Montana", "Nebraska", "North Dakota", "Wyoming"},
+    "Tennessee":      {"Alabama", "Arkansas", "Georgia", "Kentucky", "Mississippi", "Missouri", "North Carolina", "Virginia"},
+    "Texas":          {"Arkansas", "Louisiana", "New Mexico", "Oklahoma"},
+    "Utah":           {"Arizona", "Colorado", "Idaho", "Nevada", "New Mexico", "Wyoming"},
+    "Vermont":        {"Massachusetts", "New Hampshire", "New York"},
+    "Virginia":       {"Kentucky", "Maryland", "North Carolina", "Tennessee", "West Virginia"},
+    "Washington":     {"Idaho", "Oregon"},
+    "West Virginia":  {"Kentucky", "Maryland", "Ohio", "Pennsylvania", "Virginia"},
+    "Wisconsin":      {"Illinois", "Iowa", "Michigan", "Minnesota"},
+    "Wyoming":        {"Colorado", "Idaho", "Montana", "Nebraska", "South Dakota", "Utah"},
+}
 
 
 TrackingMode = Literal["idle", "tracking", "paused", "stopped"]
@@ -389,32 +441,39 @@ def compute_state_centroids() -> list[dict]:
     return result
 
 
-def get_regional_polygon(geometries: dict):
-    """Return the Shapely union of REGIONAL_STATES polygons for satellite filtering."""
-    polys = [geometries[s] for s in REGIONAL_STATES if s in geometries]
-    return unary_union(polys)
+def get_neighbor_states(selected_state: str) -> set[str]:
+    """Return the set of states that border the selected state."""
+    return STATE_NEIGHBORS.get(selected_state, set())
+
+
+def get_regional_polygon(geometries: dict, selected_state: str):
+    """Return the Shapely union of neighbor state polygons for satellite filtering."""
+    neighbors = get_neighbor_states(selected_state)
+    polys = [geometries[s] for s in neighbors if s in geometries]
+    return unary_union(polys) if polys else None
 
 
 def build_state_geojson_layer(
     geojson_raw: dict,
     selected_state: str,
-    highlight_regional: bool = False,
+    neighbor_states: set[str] | None = None,
 ) -> pdk.Layer:
     """
     Build a pydeck GeoJsonLayer for all 50 states.
 
     Visual tiers:
-      • selected_state         → vivid blue fill, bright white border
-      • REGIONAL_STATES (when highlight_regional=True) → medium blue fill
-      • all others             → very muted fill, dim border
+      • selected_state   → vivid blue fill, bright white border
+      • neighbor_states  → medium blue fill (when provided)
+      • all others       → very muted fill, dim border
     """
+    neighbors = neighbor_states or set()
     features_colored = []
     for feature in geojson_raw.get("features", []):
         name = feature["properties"].get("name", "")
         if name == selected_state:
             fill  = [88, 166, 255, 180]
             line  = [255, 255, 255, 230]
-        elif highlight_regional and name in REGIONAL_STATES:
+        elif name in neighbors:
             fill  = [50, 100, 180, 90]
             line  = [120, 160, 220, 180]
         else:
@@ -1107,6 +1166,14 @@ def live_dashboard(
 
     now = datetime.now(timezone.utc)
 
+    # ---- Auto-stop after 2 hours ----
+    if mode == "tracking" and st.session_state.start_timestamp:
+        elapsed_total = (now - st.session_state.start_timestamp).total_seconds()
+        if elapsed_total >= 7200:
+            st.info("⏱ Session automatically ended after 2 hours.")
+            _do_stop()
+            return
+
     # ---- Detect & log new passes (tracking only) ----
     if mode == "tracking" and satellites:
         known_norad = {row["NORAD ID"] for row in st.session_state.session_log}
@@ -1164,7 +1231,8 @@ def live_dashboard(
     st.markdown("")
 
     # ---- Regional satellite map (live, always at current time) ----
-    regional_polygon = get_regional_polygon(geometries)
+    neighbors = get_neighbor_states(state)
+    regional_polygon = get_regional_polygon(geometries, state)
     logged_norads: set[str] = {row["NORAD ID"] for row in st.session_state.session_log}
 
     df_map, df_over_state = _build_regional_sat_df(
@@ -1172,7 +1240,7 @@ def live_dashboard(
         regional_polygon, now, logged_norads,
     )
 
-    _render_tracking_map(df_map, state, geojson_raw, mode)
+    _render_tracking_map(df_map, state, geojson_raw, mode, neighbors)
 
     # ---- Live satellites currently above selected state (purple) ----
     st.markdown(f"#### 🟣 Live Satellites Above {state}")
@@ -1257,7 +1325,7 @@ def _build_regional_sat_df(
             # Green — passed through selected state this session; show globally
             color  = [50, 200, 100, 230]
             radius = 32000
-        elif pt.within(regional_polygon):
+        elif regional_polygon is not None and pt.within(regional_polygon):
             # Orange — in neighboring region, never visited selected state
             color  = [255, 140, 0, 230]
             radius = 32000
@@ -1281,6 +1349,7 @@ def _render_tracking_map(
     state: str,
     geojson_raw: dict,
     mode: TrackingMode,
+    neighbor_states: set[str] | None = None,
 ) -> None:
     """
     Render the tracking/paused/stopped map.
@@ -1317,7 +1386,7 @@ def _render_tracking_map(
         map_style = "dark"
 
     # State polygons + labels
-    layers.append(build_state_geojson_layer(geojson_raw, state, highlight_regional=True))
+    layers.append(build_state_geojson_layer(geojson_raw, state, neighbor_states))
     layers.append(build_state_label_layer(centroids, state))
 
     # Orange regional satellite dots
@@ -1402,7 +1471,7 @@ def render_report() -> None:
 def render_previous_reports() -> None:
     """
     Shown on the idle screen — lists every saved session report newest-first.
-    Each entry is a collapsible expander showing the full Markdown content.
+    Each entry shows a summary card; clicking expands the full satellite table.
     """
     reports = list_saved_reports()
     if not reports:
@@ -1412,16 +1481,32 @@ def render_previous_reports() -> None:
     st.markdown("### 📂 Previous Sessions")
 
     for rep in reports:
-        stop_ct  = _fmt_ct(rep["stop_dt"])
-        n        = rep["satellite_count"]
-        label    = (
-            f"**{rep['state']}** — {stop_ct} — "
-            f"{'⚠️ recovered' if 'recovered' in str(rep['path']) else ''} "
-            f"**{n} satellite{'s' if n != 1 else ''} tracked**"
+        stop_ct = _fmt_ct(rep["stop_dt"])
+        n       = rep["satellite_count"]
+        flag    = "⚠️ auto-recovered &nbsp;·&nbsp; " if "recovered" in str(rep["path"]) else ""
+
+        # Summary card always visible
+        st.markdown(
+            f"<div style='background:#161b22;border:1px solid #30363d;border-radius:8px;"
+            f"padding:12px 16px;margin-bottom:4px'>"
+            f"<span style='color:#58a6ff;font-weight:700;font-size:1rem'>{rep['state']}</span>"
+            f"&nbsp;&nbsp;<span style='color:#8b949e;font-size:0.85rem'>{stop_ct}</span><br/>"
+            f"<span style='color:#8b949e;font-size:0.8rem'>{flag}</span>"
+            f"<span style='color:#3fb950;font-weight:600'>{n} satellite{'s' if n != 1 else ''} passed through</span>"
+            f"</div>",
+            unsafe_allow_html=True,
         )
-        with st.expander(label, expanded=False):
-            st.caption(f"`{rep['path']}`")
-            st.markdown(rep["md"])
+        with st.expander("📋 View full satellite list", expanded=False):
+            st.caption(f"Report file: `{rep['path']}`")
+            # Parse and display just the pass table cleanly
+            md = rep["md"]
+            lines = md.splitlines()
+            # Find table start
+            table_lines = [l for l in lines if l.startswith("|")]
+            if table_lines:
+                st.markdown("\n".join(table_lines))
+            else:
+                st.markdown("*No passes were logged during this session.*")
 
 
 # ---------------------------------------------------------------------------
