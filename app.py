@@ -36,6 +36,7 @@ import pydeck as pdk
 import requests
 import streamlit as st
 from shapely.geometry import Point, shape
+from shapely.ops import unary_union
 from skyfield.api import EarthSatellite, load, wgs84
 
 # ---------------------------------------------------------------------------
@@ -127,6 +128,17 @@ STATE_VIEWPORTS: dict[str, tuple[float, float, int]] = {
     "Wisconsin": (44.3, -89.8, 6),
     "Wyoming": (43.0, -107.6, 6),
 }
+
+# States whose satellites are shown on the tracking map (selected state + immediate MN neighbors)
+REGIONAL_STATES = {"Minnesota", "Wisconsin", "South Dakota", "North Dakota", "Iowa"}
+
+# Permanent city markers shown inside Minnesota
+MN_CITIES = [
+    {"name": "Minneapolis", "lat": 44.9778, "lon": -93.2650},
+    {"name": "Saint Paul",  "lat": 44.9537, "lon": -93.0900},
+    {"name": "Rochester",   "lat": 44.0121, "lon": -92.4802},
+    {"name": "Duluth",      "lat": 46.7867, "lon": -92.1005},
+]
 
 TrackingMode = Literal["idle", "tracking", "paused", "stopped"]
 
@@ -277,33 +289,59 @@ def load_geojson_raw() -> dict:
         return {"type": "FeatureCollection", "features": []}
 
 
-def build_state_geojson_layer(geojson_raw: dict, selected_state: str) -> pdk.Layer:
+@st.cache_data(show_spinner=False)
+def compute_state_centroids() -> list[dict]:
+    """
+    Return a list of {name, lon, lat} dicts for every state polygon centroid.
+    Used to place TextLayer state-name labels on the map.
+    Cached once per app session — centroids never change.
+    """
+    geometries = load_state_geometries()
+    result = []
+    for name, geom in geometries.items():
+        if name:
+            c = geom.centroid
+            result.append({"name": name, "lon": round(float(c.x), 4), "lat": round(float(c.y), 4)})
+    return result
+
+
+def get_regional_polygon(geometries: dict):
+    """Return the Shapely union of REGIONAL_STATES polygons for satellite filtering."""
+    polys = [geometries[s] for s in REGIONAL_STATES if s in geometries]
+    return unary_union(polys)
+
+
+def build_state_geojson_layer(
+    geojson_raw: dict,
+    selected_state: str,
+    highlight_regional: bool = False,
+) -> pdk.Layer:
     """
     Build a pydeck GeoJsonLayer for all 50 states.
 
-    The selected state gets a vivid blue fill; all others are muted/dark so the
-    selected state stands out clearly against the base map.
+    Visual tiers:
+      • selected_state         → vivid blue fill, bright white border
+      • REGIONAL_STATES (when highlight_regional=True) → medium blue fill
+      • all others             → very muted fill, dim border
     """
     features_colored = []
     for feature in geojson_raw.get("features", []):
         name = feature["properties"].get("name", "")
-        feat = {
+        if name == selected_state:
+            fill  = [88, 166, 255, 180]
+            line  = [255, 255, 255, 230]
+        elif highlight_regional and name in REGIONAL_STATES:
+            fill  = [50, 100, 180, 90]
+            line  = [120, 160, 220, 180]
+        else:
+            fill  = [20, 35, 55, 45]
+            line  = [60, 90, 130, 120]
+
+        features_colored.append({
             "type": feature["type"],
             "geometry": feature["geometry"],
-            "properties": {
-                **feature["properties"],
-                # Per-feature fill injected here so pydeck can pick it up
-                "fill_color": (
-                    [88, 166, 255, 170] if name == selected_state
-                    else [30, 50, 75, 60]
-                ),
-                "line_color": (
-                    [255, 255, 255, 220] if name == selected_state
-                    else [80, 110, 150, 160]
-                ),
-            },
-        }
-        features_colored.append(feat)
+            "properties": {**feature["properties"], "fill_color": fill, "line_color": line},
+        })
 
     return pdk.Layer(
         "GeoJsonLayer",
@@ -316,6 +354,66 @@ def build_state_geojson_layer(geojson_raw: dict, selected_state: str) -> pdk.Lay
         filled=True,
         auto_highlight=False,
     )
+
+
+def build_state_label_layer(centroids: list[dict], selected_state: str) -> pdk.Layer:
+    """
+    Return a TextLayer that prints every state's name at its polygon centroid.
+
+    The selected state's label is larger and brighter; all others are small
+    and semi-transparent so they don't overwhelm the map at lower zoom levels.
+    """
+    labeled = [
+        {
+            **c,
+            "label_size":  14 if c["name"] == selected_state else 10,
+            "label_color": [255, 255, 255, 240] if c["name"] == selected_state
+                           else [180, 200, 220, 160],
+        }
+        for c in centroids
+    ]
+    return pdk.Layer(
+        "TextLayer",
+        data=labeled,
+        get_position=["lon", "lat"],
+        get_text="name",
+        get_size="label_size",
+        get_color="label_color",
+        get_text_anchor="'middle'",
+        get_alignment_baseline="'center'",
+        pickable=False,
+    )
+
+
+def build_city_layers() -> list[pdk.Layer]:
+    """
+    Return [ScatterplotLayer, TextLayer] permanently marking the four
+    prominent Minnesota cities.  Always shown when MN is on the map.
+    """
+    scatter = pdk.Layer(
+        "ScatterplotLayer",
+        data=MN_CITIES,
+        get_position=["lon", "lat"],
+        get_fill_color=[255, 220, 50, 255],    # gold dot
+        get_line_color=[255, 255, 255, 200],
+        get_radius=6000,
+        radius_min_pixels=5,
+        stroked=True,
+        pickable=True,
+    )
+    labels = pdk.Layer(
+        "TextLayer",
+        data=MN_CITIES,
+        get_position=["lon", "lat"],
+        get_text="name",
+        get_size=13,
+        get_color=[255, 235, 100, 255],
+        get_pixel_offset=[0, -18],             # float label above the dot
+        get_text_anchor="'middle'",
+        get_alignment_baseline="'bottom'",
+        pickable=False,
+    )
+    return [scatter, labels]
 
 
 # ---------------------------------------------------------------------------
@@ -680,28 +778,37 @@ def _render_idle_map(geojson_raw: dict, selected_state: str) -> None:
     """
     Render the always-visible USA map on the idle screen.
 
-    Uses Carto dark tiles (no Mapbox token required) with a GeoJsonLayer
-    that highlights the selected state in blue and mutes all others.
-    Viewport re-centres on the selected state.
+    Layers (bottom to top):
+      1. Carto dark base tiles (no token required)
+      2. GeoJsonLayer  — state fills + borders; selected state highlighted blue
+      3. TextLayer     — state name labels at each polygon centroid
+      4. ScatterplotLayer + TextLayer — MN city markers (always shown)
+
+    key= forces pydeck to re-centre on the selected state whenever it changes.
     """
     lat_c, lon_c, zoom = STATE_VIEWPORTS.get(selected_state, (39.5, -98.35, 4))
-    # Zoom out slightly on the idle view so the surrounding context is visible
-    idle_zoom = max(zoom - 1, 3)
+    idle_zoom = max(zoom - 1, 3)   # zoom out slightly for surrounding context
 
-    geo_layer = build_state_geojson_layer(geojson_raw, selected_state)
-    view = pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=idle_zoom, pitch=0)
+    centroids = compute_state_centroids()
+    layers: list[pdk.Layer] = [
+        build_state_geojson_layer(geojson_raw, selected_state),
+        build_state_label_layer(centroids, selected_state),
+        *build_city_layers(),
+    ]
+
+    city_tooltip = {"html": "<b>{name}</b>", "style": {"backgroundColor": "#1c2333", "color": "#e6edf3", "fontSize": "12px"}}
 
     st.pydeck_chart(
         pdk.Deck(
-            layers=[geo_layer],
-            initial_view_state=view,
+            layers=layers,
+            initial_view_state=pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=idle_zoom, pitch=0),
             map_provider="carto",
             map_style="dark",
-            tooltip=False,
+            tooltip=city_tooltip,
         ),
         use_container_width=True,
-        height=420,
-        key=f"idle_map_{selected_state}",  # re-renders (and re-centres) on state change
+        height=440,
+        key=f"idle_map_{selected_state}",
     )
 
 
@@ -876,14 +983,21 @@ def live_dashboard(
 
     st.markdown("")
 
-    # ---- Slider-filtered table & map ----
+    # ---- Regional satellite map at slider_dt ----
+    # The map always shows ALL satellites currently over the 5-state region
+    # (MN + WI + SD + ND + IA) propagated to slider_dt — in orange.
+    # This is independent of the logged-pass table below.
     slider_dt: datetime = st.session_state.slider_value or now
 
+    regional_polygon = get_regional_polygon(geometries)
+    df_regional = _build_regional_sat_df(satellites, tle_triples, regional_polygon, slider_dt)
+
+    _render_tracking_map(df_regional, state, geojson_raw, mode)
+
+    # ---- Logged-pass table, filtered by slider ----
     log = st.session_state.session_log
     if not log:
-        st.info("No satellites detected yet — keep watching!")
-        # Still render the map (with state highlight only, no scatter points)
-        _render_tracking_map([], state, geojson_raw, mode)
+        st.info("No satellites have entered the selected state yet — keep watching!")
         return
 
     df = pd.DataFrame(log)
@@ -894,152 +1008,135 @@ def live_dashboard(
 
     if df_filtered.empty:
         st.info("No passes recorded up to the selected slider time.")
-        _render_tracking_map([], state, geojson_raw, mode)
         return
 
-    # ---- Recompute nadir at slider_dt for per-satellite color coding ----
-    norad_to_idx: dict[str, int] = {
-        norad_id_from_line1(tle_triples[i][1]): i
-        for i in range(len(tle_triples))
-    }
-
-    filtered_norad = df_filtered["NORAD ID"].astype(str).tolist()
-    unique_norads = list(dict.fromkeys(filtered_norad))
-    resolvable = [n for n in unique_norads if n in norad_to_idx]
-    unique_sats = [satellites[norad_to_idx[n]] for n in resolvable]
-
-    norad_to_result: dict[str, tuple[float, float, bool]] = {}
-    if unique_sats:
-        unique_nadirs = compute_nadirs_at(unique_sats, slider_dt)
-        for k, norad in enumerate(resolvable):
-            lat, lon = float(unique_nadirs[k, 0]), float(unique_nadirs[k, 1])
-            inside = (not math.isnan(lat)) and Point(lon, lat).within(polygon)
-            norad_to_result[norad] = (lat, lon, inside)
-
-    df_map = df_filtered.copy().reset_index(drop=True)
-    df_map["map_lat"] = df_map["Entry Latitude"]
-    df_map["map_lon"] = df_map["Entry Longitude"]
-    df_map["inside"] = False
-
-    for j, norad in enumerate(filtered_norad):
-        if norad in norad_to_result:
-            lat, lon, flag = norad_to_result[norad]
-            df_map.at[j, "inside"] = flag
-            if not math.isnan(lat):
-                df_map.at[j, "map_lat"] = lat
-                df_map.at[j, "map_lon"] = lon
-
-    df_map["color"] = df_map["inside"].apply(
-        lambda x: [63, 185, 80, 230] if x else [248, 81, 73, 210]
-    )
-    df_map["radius"] = 35000
-
-    _render_tracking_map(df_map, state, geojson_raw, mode)
-
-    # ---- Data table ----
-    st.markdown("#### Logged Passes (filtered by slider)")
+    st.markdown("#### Logged Passes — Minnesota (filtered by slider)")
     display_df = df_filtered[
         ["Satellite Name", "NORAD ID", "Entry Timestamp (UTC ISO-8601)",
          "Entry Latitude", "Entry Longitude"]
     ].copy()
-
-    # Display entry timestamps in Central Time
     display_df["Entry Timestamp (CT)"] = display_df["Entry Timestamp (UTC ISO-8601)"].apply(
         lambda ts: _fmt_ct(ts.to_pydatetime())
     )
     display_df = display_df.drop(columns=["Entry Timestamp (UTC ISO-8601)"])
-
     st.dataframe(display_df, use_container_width=True, hide_index=True, height=220)
 
 
+def _build_regional_sat_df(
+    satellites: list[EarthSatellite],
+    tle_triples: list[tuple[str, str, str]],
+    regional_polygon,
+    dt: datetime,
+) -> pd.DataFrame:
+    """
+    Propagate all satellites to `dt` and return a DataFrame of those whose
+    nadir falls inside `regional_polygon` (MN + immediate neighbors).
+
+    Each row has: Satellite Name, NORAD ID, map_lat, map_lon, color, radius.
+    All dots are orange — the regional overlay does not use green/red.
+    """
+    if not satellites:
+        return pd.DataFrame()
+
+    all_nadirs = compute_nadirs_at(satellites, dt)
+    rows: list[dict] = []
+    for i, (lat, lon) in enumerate(all_nadirs):
+        if math.isnan(lat):
+            continue
+        if Point(lon, lat).within(regional_polygon):
+            rows.append({
+                "Satellite Name": satellites[i].name,
+                "NORAD ID": norad_id_from_line1(tle_triples[i][1]),
+                "map_lat": round(float(lat), 5),
+                "map_lon": round(float(lon), 5),
+                "color": [255, 140, 0, 230],   # orange
+                "radius": 32000,
+            })
+    return pd.DataFrame(rows)
+
+
 def _render_tracking_map(
-    df_map,          # pd.DataFrame or empty list
+    df_map,          # pd.DataFrame or empty DataFrame
     state: str,
     geojson_raw: dict,
     mode: TrackingMode,
 ) -> None:
     """
-    Render the tracking-mode map.
+    Render the tracking/paused/stopped map.
 
     Base map:
-      • tracking  → ESRI World Imagery satellite tiles (no token needed)
+      • tracking  → ESRI World Imagery satellite tiles (free, no token)
       • paused / stopped → Carto dark tiles
 
     Layers (bottom to top):
-      1. Satellite TileLayer base (tracking only; replaces map_style)
-      2. GeoJsonLayer  — state boundary highlight
-      3. ScatterplotLayer — satellite nadir dots (green=inside, red=outside)
+      1. TileLayer          — ESRI satellite imagery (tracking only)
+      2. GeoJsonLayer       — state fills; selected highlighted, neighbors tinted
+      3. TextLayer          — state name labels
+      4. ScatterplotLayer   — orange Starlink dots over the 5-state region
+      5. ScatterplotLayer + TextLayer — permanent MN city markers
     """
     lat_c, lon_c, zoom = STATE_VIEWPORTS.get(state, (39.5, -98.35, 4))
     view = pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=zoom, pitch=0)
 
-    geo_layer = build_state_geojson_layer(geojson_raw, state)
+    centroids = compute_state_centroids()
     layers: list[pdk.Layer] = []
 
     if mode == "tracking":
-        # ESRI satellite tile base — rendered as a pydeck layer so we can use
-        # map_style=None (blank canvas) and avoid any Mapbox token requirement.
-        sat_tile_layer = pdk.Layer(
+        layers.append(pdk.Layer(
             "TileLayer",
             data=ESRI_SAT_TILE,
             min_zoom=0,
             max_zoom=19,
             tile_size=256,
-        )
-        layers.append(sat_tile_layer)
+        ))
         map_provider = None
         map_style = None
     else:
         map_provider = "carto"
         map_style = "dark"
 
-    layers.append(geo_layer)
+    # State polygons + labels
+    layers.append(build_state_geojson_layer(geojson_raw, state, highlight_regional=True))
+    layers.append(build_state_label_layer(centroids, state))
 
+    # Orange regional satellite dots
     if isinstance(df_map, pd.DataFrame) and not df_map.empty:
-        scatter_layer = pdk.Layer(
+        layers.append(pdk.Layer(
             "ScatterplotLayer",
             data=df_map,
             get_position=["map_lon", "map_lat"],
             get_fill_color="color",
             get_radius="radius",
             pickable=True,
-            opacity=0.9,
+            opacity=0.92,
             stroked=True,
-            get_line_color=[255, 255, 255, 80],
+            get_line_color=[255, 200, 50, 120],
             line_width_min_pixels=1,
-        )
-        layers.append(scatter_layer)
+        ))
 
-    tooltip = {
+    # Permanent MN city markers (always on top)
+    layers.extend(build_city_layers())
+
+    sat_tooltip = {
         "html": "<b>{Satellite Name}</b><br/>NORAD: {NORAD ID}<br/>"
-                "Lat: {map_lat:.4f}  Lon: {map_lon:.4f}",
-        "style": {
-            "backgroundColor": "#161b22",
-            "color": "#e6edf3",
-            "fontSize": "12px",
-            "padding": "6px 10px",
-        },
+                "Lat: {map_lat}  Lon: {map_lon}",
+        "style": {"backgroundColor": "#1c2333", "color": "#e6edf3",
+                  "fontSize": "12px", "padding": "6px 10px"},
     }
 
-    deck_kwargs: dict = dict(
-        layers=layers,
-        initial_view_state=view,
-        tooltip=tooltip,
-    )
+    deck_kwargs: dict = dict(layers=layers, initial_view_state=view, tooltip=sat_tooltip)
     if map_provider:
         deck_kwargs["map_provider"] = map_provider
     if map_style is not None:
         deck_kwargs["map_style"] = map_style
 
-    st.pydeck_chart(
-        pdk.Deck(**deck_kwargs),
-        use_container_width=True,
-        height=500,
-    )
+    sat_count = len(df_map) if isinstance(df_map, pd.DataFrame) else 0
+    region_label = "MN · WI · SD · ND · IA"
 
+    st.pydeck_chart(pdk.Deck(**deck_kwargs), use_container_width=True, height=520)
     st.markdown(
-        "🟢 **Inside state boundary** at slider time &nbsp;&nbsp; "
-        "🔴 **Outside state boundary** at slider time",
+        f"🟠 **{sat_count} Starlink satellites** over {region_label} at selected time "
+        f"&nbsp;·&nbsp; 🟡 **City markers**: Minneapolis · Saint Paul · Rochester · Duluth",
         unsafe_allow_html=True,
     )
 
