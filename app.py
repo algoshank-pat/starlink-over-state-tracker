@@ -103,7 +103,7 @@ STATES_GEOJSON_URL = (
 )
 STATES_GEOJSON_CACHE = Path(".cache_us_states.json")
 
-REFRESH_INTERVAL = "10s"
+REFRESH_INTERVAL = "60s"
 
 # ESRI World Imagery tile URL — free, no API key required.
 # Used as the satellite base map when tracking is active.
