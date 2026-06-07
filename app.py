@@ -64,11 +64,68 @@ SPACETRACK_TLE_URL    = (
 
 TLE_CACHE_TTL = 3600 * 6  # st.cache_data TTL — controls in-memory reuse
 
-CREDENTIALS_FILE = Path(".starlink_credentials.json")
+CREDENTIALS_FILE   = Path(".starlink_credentials.json")
+SESSION_SENTINEL   = Path(".session_active.json")   # exists only while a session is live
 
 # Daily on-disk cache: one file per calendar date (UTC).
 def _tle_cache_path() -> Path:
     return Path(f".cache_starlink_{datetime.now(timezone.utc).strftime('%Y%m%d')}.txt")
+
+
+# ---------------------------------------------------------------------------
+# Session sentinel helpers  (crash-recovery)
+# ---------------------------------------------------------------------------
+
+def _write_sentinel(state: str, start_ts: datetime) -> None:
+    """Mark a session as active so a crash can be detected on next startup."""
+    SESSION_SENTINEL.write_text(
+        json.dumps({
+            "state": state,
+            "start_utc": start_ts.isoformat(),
+        }),
+        encoding="utf-8",
+    )
+
+
+def _clear_sentinel() -> None:
+    """Remove the sentinel file after a clean stop."""
+    try:
+        SESSION_SENTINEL.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _recover_interrupted_session() -> dict | None:
+    """
+    Called once on startup.  If a sentinel file exists the previous session
+    ended without a clean Stop (crash / browser close / process kill).
+
+    Returns the recovered report dict  {'state', 'md', 'path', 'recovered': True}
+    or None if nothing to recover.
+    """
+    if not SESSION_SENTINEL.exists():
+        return None
+    try:
+        data    = json.loads(SESSION_SENTINEL.read_text(encoding="utf-8"))
+        state   = data["state"]
+        start_ts = datetime.fromisoformat(data["start_utc"])
+        stop_ts  = datetime.now(timezone.utc)   # best estimate
+
+        csv_p = csv_path(state)
+        if not csv_p.exists():
+            # Nothing was logged — just discard the sentinel
+            _clear_sentinel()
+            return None
+
+        md   = generate_report(state, start_ts, stop_ts)
+        path = save_report(state, md, stop_ts)
+        _clear_sentinel()
+
+        return {"state": state, "md": md, "path": str(path), "recovered": True}
+    except Exception:
+        # Corrupt sentinel — remove and move on
+        _clear_sentinel()
+        return None
 
 
 def _load_credentials() -> tuple[str, str]:
@@ -764,6 +821,47 @@ def save_report(state: str, md: str, stop_ts: datetime) -> Path:
     return p
 
 
+def list_saved_reports() -> list[dict]:
+    """
+    Scan the working directory for saved session report files.
+
+    Returns a list of dicts (newest first):
+      { path, state, stop_dt (datetime), satellite_count (int), md (str) }
+    """
+    reports = []
+    for p in sorted(Path(".").glob("*_session_report_*.txt") or [], reverse=True):
+        pass  # glob placeholder — real one below
+
+    results = []
+    for p in sorted(Path(".").glob("*_session_report_*.md"), reverse=True):
+        try:
+            stem  = p.stem   # e.g. "Minnesota_session_report_20260607_183000"
+            parts = stem.split("_session_report_")
+            state = parts[0].replace("_", " ")
+            ts_str = parts[1]                       # "20260607_183000"
+            stop_dt = datetime.strptime(ts_str, "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
+            md = p.read_text(encoding="utf-8")
+            # Parse satellite count from the report header line
+            sat_count = 0
+            for line in md.splitlines():
+                if "Unique satellites tracked:" in line:
+                    try:
+                        sat_count = int(line.split(":")[-1].strip().rstrip("  "))
+                    except ValueError:
+                        pass
+                    break
+            results.append({
+                "path": p,
+                "state": state,
+                "stop_dt": stop_dt,
+                "satellite_count": sat_count,
+                "md": md,
+            })
+        except Exception:
+            continue
+    return results
+
+
 # ---------------------------------------------------------------------------
 # UI helpers
 # ---------------------------------------------------------------------------
@@ -950,26 +1048,30 @@ def _render_idle_map(
 
 def _begin_session() -> None:
     """Start a brand-new tracking session."""
-    st.session_state.start_timestamp = datetime.now(timezone.utc)
-    st.session_state.last_log_timestamp = st.session_state.start_timestamp
+    now = datetime.now(timezone.utc)
+    st.session_state.start_timestamp = now
+    st.session_state.last_log_timestamp = now
     st.session_state.session_log = []
     st.session_state.report_md = None
-    init_csv(st.session_state.selected_state)
+    state = st.session_state.selected_state
+    init_csv(state)
+    _write_sentinel(state, now)   # crash-recovery marker
     _transition("tracking")
     st.rerun()
 
 
 def _do_stop() -> None:
     """Stop tracking, generate the report, persist to disk."""
-    stop_ts = datetime.now(timezone.utc)
-    state = st.session_state.selected_state
+    stop_ts  = datetime.now(timezone.utc)
+    state    = st.session_state.selected_state
     start_ts: datetime = st.session_state.start_timestamp
 
-    md = generate_report(state, start_ts, stop_ts)
+    md   = generate_report(state, start_ts, stop_ts)
     path = save_report(state, md, stop_ts)
-    st.session_state.report_md = md
+    st.session_state.report_md    = md
     st.session_state._report_path = str(path)
 
+    _clear_sentinel()   # clean stop — no recovery needed
     _transition("stopped")
     st.rerun()
 
@@ -1267,22 +1369,59 @@ def _render_tracking_map(
 
 
 def render_report() -> None:
+    """Show the current session report (stopped state) + New Session button."""
     if st.session_state.mode != "stopped":
         return
-    md = st.session_state.get("report_md")
+    md   = st.session_state.get("report_md")
     path = st.session_state.get("_report_path", "")
+    recovered = st.session_state.get("_report_recovered", False)
+
     if md:
         st.markdown("---")
+        if recovered:
+            st.warning(
+                "⚠️ The previous session ended unexpectedly (app closed without stopping). "
+                "The report below was auto-generated from the logged data.",
+                icon=None,
+            )
         st.markdown("### 📄 Session Report")
         if path:
             st.caption(f"Saved to: `{path}`")
         st.markdown(md)
+
     if st.button("🔄 New Session", type="primary"):
         _transition("idle")
-        st.session_state.session_log = []
-        st.session_state.start_timestamp = None
+        st.session_state.session_log        = []
+        st.session_state.start_timestamp    = None
         st.session_state.last_log_timestamp = None
+        st.session_state.report_md          = None
+        st.session_state._report_recovered  = False
         st.rerun()
+
+
+def render_previous_reports() -> None:
+    """
+    Shown on the idle screen — lists every saved session report newest-first.
+    Each entry is a collapsible expander showing the full Markdown content.
+    """
+    reports = list_saved_reports()
+    if not reports:
+        return
+
+    st.markdown("---")
+    st.markdown("### 📂 Previous Sessions")
+
+    for rep in reports:
+        stop_ct  = _fmt_ct(rep["stop_dt"])
+        n        = rep["satellite_count"]
+        label    = (
+            f"**{rep['state']}** — {stop_ct} — "
+            f"{'⚠️ recovered' if 'recovered' in str(rep['path']) else ''} "
+            f"**{n} satellite{'s' if n != 1 else ''} tracked**"
+        )
+        with st.expander(label, expanded=False):
+            st.caption(f"`{rep['path']}`")
+            st.markdown(rep["md"])
 
 
 # ---------------------------------------------------------------------------
@@ -1393,6 +1532,25 @@ def render_tle_sidebar() -> tuple[str, str]:
 
 
 def main() -> None:
+    # ---- Crash recovery (runs once per browser session) ----
+    if "recovery_checked" not in st.session_state:
+        st.session_state.recovery_checked = True
+        recovered = _recover_interrupted_session()
+        if recovered:
+            # Surface the recovered report immediately in stopped state
+            st.session_state.mode            = "stopped"
+            st.session_state.report_md       = recovered["md"]
+            st.session_state._report_path    = recovered["path"]
+            st.session_state._report_recovered = True
+            # Populate session_log from the CSV so metrics render
+            try:
+                df_rec = pd.read_csv(csv_path(recovered["state"]))
+                st.session_state.session_log = df_rec.to_dict("records")
+            except Exception:
+                st.session_state.session_log = []
+            st.session_state.selected_state  = recovered["state"]
+            st.session_state.start_timestamp = datetime.now(timezone.utc)  # placeholder
+
     # load_state_geometries must run first — it writes the disk cache that
     # load_geojson_raw() reads.
     geometries = load_state_geometries()
@@ -1402,7 +1560,7 @@ def main() -> None:
 
     try:
         tle_triples = fetch_starlink_tles(st_email, st_password)
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         st.error(
             "**Could not load TLE data.**  \n"
             "👉 Open the sidebar and enter your **Space-Track.org** credentials "
@@ -1421,6 +1579,10 @@ def main() -> None:
         live_dashboard(geometries, satellites, tle_triples, geojson_raw)
 
     render_report()
+
+    # Show historical reports on idle screen
+    if mode == "idle":
+        render_previous_reports()
 
 
 if __name__ == "__main__":
