@@ -146,7 +146,7 @@ st.set_page_config(
     page_title="Starlink Over-State Tracker",
     page_icon="🛰️",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="auto",
 )
 
 # ---------------------------------------------------------------------------
@@ -1169,15 +1169,66 @@ def render_report() -> None:
 # ---------------------------------------------------------------------------
 
 
+def render_tle_sidebar() -> None:
+    """
+    Sidebar panel for manual TLE loading.
+
+    CelesTrak blocks automated Python requests via Cloudflare WAF.
+    A browser can download the file fine — this widget lets the user
+    drop that file straight into the app.
+    """
+    with st.sidebar:
+        st.markdown("### 🛰️ TLE Data")
+        st.markdown(
+            "If satellite data fails to load automatically, download the TLE "
+            "file manually and upload it here."
+        )
+        st.markdown(
+            "**Step 1** — Open this link in your browser and save the page "
+            "(`Ctrl+S`) as a plain `.txt` file:  \n"
+            "`celestrak.org/NORAD/elements/`  \n"
+            "`gp.php?GROUP=starlink&FORMAT=tle`"
+        )
+        st.markdown("**Step 2** — Upload the saved file below:")
+        uploaded = st.file_uploader(
+            "Upload Starlink TLE file", type=["txt", "tle"], label_visibility="collapsed"
+        )
+        if uploaded is not None:
+            try:
+                content = uploaded.read().decode("utf-8")
+                if "1 " in content and "2 " in content:
+                    TLE_FILE_CACHE.write_text(content, encoding="utf-8")
+                    st.success("TLE file saved — refreshing…")
+                    # Clear the cached (failed) result so next run re-fetches from disk
+                    fetch_starlink_tles.clear()
+                    st.rerun()
+                else:
+                    st.error("File doesn't look like TLE data. Make sure you saved the raw text.")
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not read file: {exc}")
+
+        if TLE_FILE_CACHE.exists():
+            age_min = int((datetime.now(timezone.utc).timestamp() - TLE_FILE_CACHE.stat().st_mtime) / 60)
+            st.caption(f"Local TLE cache: {age_min} min old")
+        else:
+            st.caption("No local TLE cache yet.")
+
+
 def main() -> None:
     # load_state_geometries must run first — it writes the disk cache that
     # load_geojson_raw() reads.
     geometries = load_state_geometries()
     geojson_raw = load_geojson_raw()
+
+    render_tle_sidebar()
+
     try:
         tle_triples = fetch_starlink_tles()
     except Exception as exc:  # noqa: BLE001
-        st.error(f"Could not fetch TLEs: {exc}")
+        st.error(
+            "**Could not fetch TLE data.** CelesTrak is blocking automated requests.  \n"
+            "👉 Open the sidebar (← arrow, top-left) and upload a TLE file manually."
+        )
         tle_triples = []
     satellites: list[EarthSatellite] = build_satellites(tle_triples) if tle_triples else []
 
