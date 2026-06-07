@@ -1,0 +1,14 @@
+# Runtime-generated output files
+.cache_us_states.json
+*_active_session.csv
+*_session_report_*.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Streamlit
+.streamlit/
