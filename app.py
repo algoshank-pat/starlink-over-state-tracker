@@ -315,8 +315,9 @@ def fetch_starlink_tles() -> list[tuple[str, str, str]]:
     Fetch Starlink TLEs from CelesTrak and parse into (name, line1, line2) tuples.
     Cached for TLE_CACHE_TTL seconds so CelesTrak is not hammered on each rerun.
     """
+    headers = {"User-Agent": "Mozilla/5.0 (Starlink-Tracker/1.0; +https://github.com)"}
     try:
-        resp = requests.get(CELESTRAK_URL, timeout=20)
+        resp = requests.get(CELESTRAK_URL, timeout=20, headers=headers)
         resp.raise_for_status()
         lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
     except Exception as exc:  # noqa: BLE001
