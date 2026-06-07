@@ -809,6 +809,7 @@ def render_header() -> None:
 def render_controls(
     geometries: dict,
     satellites: list[EarthSatellite],
+    tle_triples: list[tuple[str, str, str]],
     geojson_raw: dict,
 ) -> None:
     """Render state selector, control buttons, idle metric, and idle map."""
@@ -1407,7 +1408,7 @@ def main() -> None:
     satellites: list[EarthSatellite] = build_satellites(tle_triples) if tle_triples else []
 
     render_header()
-    render_controls(geometries, satellites, geojson_raw)
+    render_controls(geometries, satellites, tle_triples, geojson_raw)
 
     mode: TrackingMode = st.session_state.mode
 
