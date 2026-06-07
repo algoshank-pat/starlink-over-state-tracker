@@ -388,54 +388,66 @@ def build_state_label_layer(centroids: list[dict], selected_state: str) -> pdk.L
 # ---------------------------------------------------------------------------
 
 
-def _fetch_tle_text(url: str, headers: dict) -> str | None:
+_CELESTRAK_NO_UPDATE_PHRASE = "has not updated since your last successful download"
+
+
+def _is_celestrak_no_update(text: str) -> bool:
+    """Return True when CelesTrak replies that data hasn't changed yet."""
+    return _CELESTRAK_NO_UPDATE_PHRASE in text
+
+
+def _fetch_tle_text(url: str, headers: dict) -> tuple[str | None, bool]:
     """
     Attempt to download TLE text from `url`.
 
-    Two-pass strategy per URL:
+    Returns (text, no_update) where:
+      • text      — raw TLE string on success, None on failure
+      • no_update — True when CelesTrak said data hasn't changed since last download
+                    (caller should fall back to local cache without treating it as error)
+
+    Three-pass strategy per URL:
       Pass 1 — requests with full SSL verification.
-      Pass 2 — requests with verify=False  (handles expired certs like celestrak.com).
-      Pass 3 — stdlib urllib (different TLS fingerprint; can bypass Cloudflare WAF
-                that blocks the requests/urllib3 User-Agent even with custom headers).
-    Returns the raw text on success, None on all failures.
+      Pass 2 — requests with verify=False  (expired certs, e.g. celestrak.com).
+      Pass 3 — stdlib urllib (different TLS fingerprint; bypasses Cloudflare WAF
+                that blocks urllib3 even with custom headers).
     """
-    # Pass 1: requests + SSL verify
-    try:
-        resp = requests.get(url, headers=headers, timeout=20, allow_redirects=True)
-        resp.raise_for_status()
-        if "1 " in resp.text and "2 " in resp.text:
-            return resp.text
-    except Exception:  # noqa: BLE001
-        pass
-
-    # Pass 2: requests, SSL verification disabled (catches expired-cert errors)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # suppress InsecureRequestWarning
-            resp = requests.get(url, headers=headers, timeout=20,
-                                allow_redirects=True, verify=False)
-            resp.raise_for_status()
-            if "1 " in resp.text and "2 " in resp.text:
-                return resp.text
-    except Exception:  # noqa: BLE001
-        pass
-
-    # Pass 3: urllib with custom SSL context (different TLS fingerprint)
-    for verify_ssl in (True, False):
+    for attempt in range(3):
         try:
-            ctx = ssl.create_default_context()
-            if not verify_ssl:
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
-                text = r.read().decode("utf-8")
-                if "1 " in text and "2 " in text:
-                    return text
+            if attempt < 2:
+                verify = (attempt == 0)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    resp = requests.get(url, headers=headers, timeout=20,
+                                        allow_redirects=True, verify=verify)
+                    resp.raise_for_status()
+                    text = resp.text
+            else:
+                # Pass 3: urllib — different TLS fingerprint
+                for ssl_verify in (True, False):
+                    ctx = ssl.create_default_context()
+                    if not ssl_verify:
+                        ctx.check_hostname = False
+                        ctx.verify_mode = ssl.CERT_NONE
+                    req = urllib.request.Request(url, headers=headers)
+                    try:
+                        with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+                            text = r.read().decode("utf-8")
+                            break
+                    except Exception:  # noqa: BLE001
+                        text = None
+                if not text:
+                    continue
+
+            if _is_celestrak_no_update(text):
+                return None, True          # data unchanged — use local cache
+
+            if "1 " in text and "2 " in text:
+                return text, False         # valid TLE data
+
         except Exception:  # noqa: BLE001
             pass
 
-    return None
+    return None, False
 
 
 @st.cache_data(ttl=TLE_CACHE_TTL, show_spinner="Fetching Starlink TLEs…")
@@ -463,19 +475,31 @@ def fetch_starlink_tles() -> list[tuple[str, str, str]]:
     }
 
     text: str | None = None
+    got_no_update = False
+
     for url in CELESTRAK_URLS:
-        text = _fetch_tle_text(url, headers)
+        text, no_update = _fetch_tle_text(url, headers)
         if text:
             TLE_FILE_CACHE.write_text(text, encoding="utf-8")
             break
+        if no_update:
+            got_no_update = True
+            break   # CelesTrak confirmed data unchanged — use local cache
 
     if text is None:
         if TLE_FILE_CACHE.exists():
+            # Either CelesTrak said "no update" or all URLs failed — either way
+            # the local cache is the best data we have.
             text = TLE_FILE_CACHE.read_text(encoding="utf-8")
         else:
+            if got_no_update:
+                raise RuntimeError(
+                    "CelesTrak says data has not changed, but no local cache exists yet. "
+                    "Use the sidebar to upload a TLE file downloaded in your browser."
+                )
             raise RuntimeError(
                 "All CelesTrak URLs failed and no local TLE cache exists. "
-                "Check your internet connection and try again."
+                "Use the sidebar to upload a TLE file downloaded in your browser."
             )
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -1209,7 +1233,8 @@ def render_tle_sidebar() -> None:
 
         if TLE_FILE_CACHE.exists():
             age_min = int((datetime.now(timezone.utc).timestamp() - TLE_FILE_CACHE.stat().st_mtime) / 60)
-            st.caption(f"Local TLE cache: {age_min} min old")
+            freshness = "🟢 fresh" if age_min < 120 else "🟡 stale"
+            st.caption(f"Local TLE cache: {age_min} min old ({freshness})")
         else:
             st.caption("No local TLE cache yet.")
 
