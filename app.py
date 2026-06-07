@@ -1057,20 +1057,35 @@ def live_dashboard(
     st.markdown("")
 
     # ---- Regional satellite map at slider_dt ----
-    # The map always shows ALL satellites currently over the 5-state region
-    # (MN + WI + SD + ND + IA) propagated to slider_dt — in orange.
-    # This is independent of the logged-pass table below.
     slider_dt: datetime = st.session_state.slider_value or now
 
     regional_polygon = get_regional_polygon(geometries)
-    df_regional = _build_regional_sat_df(satellites, tle_triples, regional_polygon, slider_dt)
+    logged_norads: set[str] = {row["NORAD ID"] for row in st.session_state.session_log}
 
-    _render_tracking_map(df_regional, state, geojson_raw, mode)
+    df_map, df_over_state = _build_regional_sat_df(
+        satellites, tle_triples, geometries, state,
+        regional_polygon, slider_dt, logged_norads,
+    )
 
-    # ---- Logged-pass table, filtered by slider ----
+    _render_tracking_map(df_map, state, geojson_raw, mode)
+
+    # ---- Live satellites currently above selected state (purple) ----
+    st.markdown(f"#### 🟣 Live Satellites Above {state}")
+    if df_over_state.empty:
+        st.info(f"No Starlink satellites directly over {state} at the selected time.")
+    else:
+        st.dataframe(
+            df_over_state,
+            use_container_width=True,
+            hide_index=True,
+            height=min(60 + len(df_over_state) * 35, 300),
+        )
+
+    # ---- Satellites that passed through this session ----
+    st.markdown(f"#### 🟢 Satellites That Passed Through {state} This Session")
     log = st.session_state.session_log
     if not log:
-        st.info("No satellites have entered the selected state yet — keep watching!")
+        st.info(f"No satellites have entered {state} yet this session — keep watching!")
         return
 
     df = pd.DataFrame(log)
@@ -1083,7 +1098,6 @@ def live_dashboard(
         st.info("No passes recorded up to the selected slider time.")
         return
 
-    st.markdown("#### Logged Passes — Minnesota (filtered by slider)")
     display_df = df_filtered[
         ["Satellite Name", "NORAD ID", "Entry Timestamp (UTC ISO-8601)",
          "Entry Latitude", "Entry Longitude"]
@@ -1092,40 +1106,72 @@ def live_dashboard(
         lambda ts: _fmt_ct(ts.to_pydatetime())
     )
     display_df = display_df.drop(columns=["Entry Timestamp (UTC ISO-8601)"])
-    st.dataframe(display_df, use_container_width=True, hide_index=True, height=220)
+    st.dataframe(display_df, use_container_width=True, hide_index=True, height=280)
 
 
 def _build_regional_sat_df(
     satellites: list[EarthSatellite],
     tle_triples: list[tuple[str, str, str]],
+    geometries: dict,
+    selected_state: str,
     regional_polygon,
     dt: datetime,
-) -> pd.DataFrame:
+    logged_norads: set[str],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Propagate all satellites to `dt` and return a DataFrame of those whose
-    nadir falls inside `regional_polygon` (MN + immediate neighbors).
+    Propagate all satellites to `dt` and classify those over the region.
 
-    Each row has: Satellite Name, NORAD ID, map_lat, map_lon, color, radius.
-    All dots are orange — the regional overlay does not use green/red.
+    Color tiers:
+      • Purple  [160, 32, 240] — nadir currently inside selected state
+      • Green   [50, 200, 100] — previously logged over selected state, now in region
+      • Orange  [255, 140, 0]  — in region, never visited selected state
+
+    Returns (map_df, over_state_df):
+      map_df        — all colored rows for ScatterplotLayer
+      over_state_df — only the purple rows, for the live satellite table
     """
     if not satellites:
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
 
+    state_polygon = geometries.get(selected_state)
     all_nadirs = compute_nadirs_at(satellites, dt)
-    rows: list[dict] = []
+    map_rows: list[dict] = []
+    over_state_rows: list[dict] = []
+
     for i, (lat, lon) in enumerate(all_nadirs):
         if math.isnan(lat):
             continue
-        if Point(lon, lat).within(regional_polygon):
-            rows.append({
+        pt = Point(lon, lat)
+        norad = norad_id_from_line1(tle_triples[i][1])
+
+        if state_polygon and pt.within(state_polygon):
+            color  = [160, 32, 240, 230]   # purple — over selected state right now
+            radius = 36000
+            over_state_rows.append({
                 "Satellite Name": satellites[i].name,
-                "NORAD ID": norad_id_from_line1(tle_triples[i][1]),
-                "map_lat": round(float(lat), 5),
-                "map_lon": round(float(lon), 5),
-                "color": [255, 140, 0, 230],   # orange
-                "radius": 32000,
+                "NORAD ID": norad,
+                "Latitude": round(float(lat), 4),
+                "Longitude": round(float(lon), 4),
             })
-    return pd.DataFrame(rows)
+        elif pt.within(regional_polygon):
+            if norad in logged_norads:
+                color = [50, 200, 100, 230]   # green — passed through, now nearby
+            else:
+                color = [255, 140, 0, 230]    # orange — regional, never visited
+            radius = 32000
+        else:
+            continue
+
+        map_rows.append({
+            "Satellite Name": satellites[i].name,
+            "NORAD ID": norad,
+            "map_lat": round(float(lat), 5),
+            "map_lon": round(float(lon), 5),
+            "color": color,
+            "radius": radius,
+        })
+
+    return pd.DataFrame(map_rows), pd.DataFrame(over_state_rows)
 
 
 def _render_tracking_map(
@@ -1200,14 +1246,19 @@ def _render_tracking_map(
     if map_style is not None:
         deck_kwargs["map_style"] = map_style
 
-    sat_count = len(df_map) if isinstance(df_map, pd.DataFrame) else 0
-    region_label = "MN · WI · SD · ND · IA"
-
     st.pydeck_chart(pdk.Deck(**deck_kwargs), use_container_width=True, height=520)
-    st.markdown(
-        f"🟠 **{sat_count} Starlink satellites** over {region_label} at selected time",
-        unsafe_allow_html=True,
-    )
+    if isinstance(df_map, pd.DataFrame) and not df_map.empty:
+        n_purple = int((df_map["color"].apply(lambda c: c[0] == 160 and c[1] == 32)).sum())
+        n_green  = int((df_map["color"].apply(lambda c: c[0] == 50  and c[1] == 200)).sum())
+        n_orange = int((df_map["color"].apply(lambda c: c[0] == 255 and c[1] == 140)).sum())
+        st.markdown(
+            f"🟣 **{n_purple} over {state}** &nbsp;|&nbsp; "
+            f"🟢 **{n_green} passed through** &nbsp;|&nbsp; "
+            f"🟠 **{n_orange} neighboring states**",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown("*No satellites detected in the region at selected time.*")
 
 
 # ---------------------------------------------------------------------------
