@@ -1,6 +1,6 @@
 # Runtime-generated output files
 .cache_us_states.json
-.cache_starlink_tles.txt
+.cache_starlink_*.txt
 *_active_session.csv
 *_session_report_*.md
 

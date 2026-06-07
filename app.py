@@ -26,6 +26,7 @@ import csv
 import json
 import math
 import ssl
+import subprocess
 import urllib.request
 import warnings
 from datetime import datetime, timezone
@@ -46,19 +47,15 @@ from skyfield.api import EarthSatellite, load, wgs84
 # Constants
 # ---------------------------------------------------------------------------
 
-TLE_CACHE_TTL = 3600 * 6  # 6 hours — be a good CelesTrak citizen
+CELESTRAK_TLE_URL = (
+    "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle"
+)
+TLE_CACHE_TTL = 3600 * 6  # st.cache_data TTL — controls in-memory reuse
 
-# Tried in order; first successful response wins.
-CELESTRAK_URLS = [
-    "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle",
-    "https://celestrak.com/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle",
-    "https://celestrak.com/NORAD/elements/starlink.txt",
-    "https://celestrak.org/pub/TLE/catalog/starlink.txt",
-]
-
-# Local file cache — written on every successful network fetch so the app
-# survives future outages by falling back to the last known-good TLE set.
-TLE_FILE_CACHE = Path(".cache_starlink_tles.txt")
+# Daily on-disk cache: one file per calendar date (UTC).
+# Keeps today's TLEs across Streamlit reruns without hitting CelesTrak again.
+def _tle_cache_path() -> Path:
+    return Path(f".cache_starlink_{datetime.now(timezone.utc).strftime('%Y%m%d')}.txt")
 
 STATES_GEOJSON_URL = (
     "https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/"
@@ -388,120 +385,113 @@ def build_state_label_layer(centroids: list[dict], selected_state: str) -> pdk.L
 # ---------------------------------------------------------------------------
 
 
-_CELESTRAK_NO_UPDATE_PHRASE = "has not updated since your last successful download"
+def _is_valid_tle(text: str) -> bool:
+    """Return True if text contains at least one valid TLE triple."""
+    return "1 " in text and "2 " in text
 
 
-def _is_celestrak_no_update(text: str) -> bool:
-    """Return True when CelesTrak replies that data hasn't changed yet."""
-    return _CELESTRAK_NO_UPDATE_PHRASE in text
+def _celestrak_rate_limited(text: str) -> bool:
+    """CelesTrak returns a plain message (not TLE data) when rate-limiting."""
+    return "has not updated since your last successful download" in text
 
 
-def _fetch_tle_text(url: str, headers: dict) -> tuple[str | None, bool]:
+def _fetch_via_curl(url: str) -> str | None:
     """
-    Attempt to download TLE text from `url`.
+    Download `url` using the system curl executable.
 
-    Returns (text, no_update) where:
-      • text      — raw TLE string on success, None on failure
-      • no_update — True when CelesTrak said data hasn't changed since last download
-                    (caller should fall back to local cache without treating it as error)
-
-    Three-pass strategy per URL:
-      Pass 1 — requests with full SSL verification.
-      Pass 2 — requests with verify=False  (expired certs, e.g. celestrak.com).
-      Pass 3 — stdlib urllib (different TLS fingerprint; bypasses Cloudflare WAF
-                that blocks urllib3 even with custom headers).
+    curl has a completely different TLS/JA3 fingerprint from Python's http
+    stack and is not blocked by Cloudflare's WAF.  Windows 10/11 ships
+    curl.exe in C:\\Windows\\System32, so no extra install is needed.
     """
-    for attempt in range(3):
+    for curl_cmd in ("curl", r"C:\Windows\System32\curl.exe"):
         try:
-            if attempt < 2:
-                verify = (attempt == 0)
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    resp = requests.get(url, headers=headers, timeout=20,
-                                        allow_redirects=True, verify=verify)
-                    resp.raise_for_status()
-                    text = resp.text
-            else:
-                # Pass 3: urllib — different TLS fingerprint
-                for ssl_verify in (True, False):
-                    ctx = ssl.create_default_context()
-                    if not ssl_verify:
-                        ctx.check_hostname = False
-                        ctx.verify_mode = ssl.CERT_NONE
-                    req = urllib.request.Request(url, headers=headers)
-                    try:
-                        with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
-                            text = r.read().decode("utf-8")
-                            break
-                    except Exception:  # noqa: BLE001
-                        text = None
-                if not text:
-                    continue
-
-            if _is_celestrak_no_update(text):
-                return None, True          # data unchanged — use local cache
-
-            if "1 " in text and "2 " in text:
-                return text, False         # valid TLE data
-
+            result = subprocess.run(
+                [
+                    curl_cmd, "-s", "-L", "--compressed",
+                    "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "-H", "Accept: text/plain,*/*",
+                    "--max-time", "15",
+                    url,
+                ],
+                capture_output=True, text=True, timeout=20,
+            )
+            if result.returncode == 0 and _is_valid_tle(result.stdout):
+                return result.stdout
         except Exception:  # noqa: BLE001
             pass
+    return None
 
-    return None, False
+
+def _fetch_via_urllib(url: str) -> str | None:
+    """Download using stdlib urllib — different TLS fingerprint from requests/urllib3."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "text/plain,*/*",
+    }
+    for verify in (True, False):
+        try:
+            ctx = ssl.create_default_context()
+            if not verify:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
+                text = r.read().decode("utf-8")
+                if _is_valid_tle(text):
+                    return text
+                if _celestrak_rate_limited(text):
+                    return "RATE_LIMITED"
+        except Exception:  # noqa: BLE001
+            pass
+    return None
 
 
-@st.cache_data(ttl=TLE_CACHE_TTL, show_spinner="Fetching Starlink TLEs…")
+@st.cache_data(ttl=TLE_CACHE_TTL, show_spinner="Downloading Starlink TLEs…")
 def fetch_starlink_tles() -> list[tuple[str, str, str]]:
     """
     Fetch Starlink TLEs and parse into (name, line1, line2) tuples.
 
-    Strategy:
-      1. Try every URL in CELESTRAK_URLS using _fetch_tle_text(), which itself
-         tries requests (verify=True), requests (verify=False), and urllib —
-         covering 403 WAF blocks, expired SSL certs, and TLS-fingerprint issues.
-      2. On success write raw text to TLE_FILE_CACHE as a local backup.
-      3. If all URLs fail but a local backup exists, use it silently.
-      4. Raise (not return []) so @st.cache_data does NOT cache the failure.
+    Download strategy (fastest / most reliable first):
+      1. Daily on-disk cache  — if today's file exists, use it instantly.
+      2. curl.exe             — ships with Windows 10/11; bypasses Cloudflare WAF.
+      3. urllib               — different TLS fingerprint fallback.
+      4. CelesTrak rate-limit — if server says 'no update', use yesterday's cache.
+      5. Sidebar upload       — user-supplied file used if everything else fails.
+
+    Raises on total failure so @st.cache_data does NOT cache the error.
     """
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/125.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/plain, text/html, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Connection": "keep-alive",
-    }
+    cache_path = _tle_cache_path()
 
-    text: str | None = None
-    got_no_update = False
+    # 1. Use today's on-disk cache if it already exists
+    if cache_path.exists():
+        return _parse_tle_text(cache_path.read_text(encoding="utf-8"))
 
-    for url in CELESTRAK_URLS:
-        text, no_update = _fetch_tle_text(url, headers)
-        if text:
-            TLE_FILE_CACHE.write_text(text, encoding="utf-8")
-            break
-        if no_update:
-            got_no_update = True
-            break   # CelesTrak confirmed data unchanged — use local cache
+    # 2. Try curl (bypasses Cloudflare WAF)
+    text = _fetch_via_curl(CELESTRAK_TLE_URL)
 
-    if text is None:
-        if TLE_FILE_CACHE.exists():
-            # Either CelesTrak said "no update" or all URLs failed — either way
-            # the local cache is the best data we have.
-            text = TLE_FILE_CACHE.read_text(encoding="utf-8")
-        else:
-            if got_no_update:
-                raise RuntimeError(
-                    "CelesTrak says data has not changed, but no local cache exists yet. "
-                    "Use the sidebar to upload a TLE file downloaded in your browser."
-                )
-            raise RuntimeError(
-                "All CelesTrak URLs failed and no local TLE cache exists. "
-                "Use the sidebar to upload a TLE file downloaded in your browser."
-            )
+    # 3. Fallback: urllib
+    if not text:
+        text = _fetch_via_urllib(CELESTRAK_TLE_URL)
 
+    # 4. Rate-limited — fall back to most recent existing cache file
+    if text == "RATE_LIMITED" or not text:
+        existing = sorted(Path(".").glob(".cache_starlink_*.txt"), reverse=True)
+        if existing:
+            return _parse_tle_text(existing[0].read_text(encoding="utf-8"))
+
+    if text and _is_valid_tle(text):
+        cache_path.write_text(text, encoding="utf-8")
+        return _parse_tle_text(text)
+
+    # 5. Total failure
+    raise RuntimeError(
+        "Could not download TLEs automatically. "
+        "Use the sidebar uploader to load a TLE file from your browser."
+    )
+
+
+def _parse_tle_text(text: str) -> list[tuple[str, str, str]]:
+    """Parse raw TLE text into (name, line1, line2) triples."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     triples: list[tuple[str, str, str]] = []
     i = 0
@@ -1220,10 +1210,9 @@ def render_tle_sidebar() -> None:
         if uploaded is not None:
             try:
                 content = uploaded.read().decode("utf-8")
-                if "1 " in content and "2 " in content:
-                    TLE_FILE_CACHE.write_text(content, encoding="utf-8")
+                if _is_valid_tle(content):
+                    _tle_cache_path().write_text(content, encoding="utf-8")
                     st.success("TLE file saved — refreshing…")
-                    # Clear the cached (failed) result so next run re-fetches from disk
                     fetch_starlink_tles.clear()
                     st.rerun()
                 else:
@@ -1231,10 +1220,11 @@ def render_tle_sidebar() -> None:
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Could not read file: {exc}")
 
-        if TLE_FILE_CACHE.exists():
-            age_min = int((datetime.now(timezone.utc).timestamp() - TLE_FILE_CACHE.stat().st_mtime) / 60)
+        existing = sorted(Path(".").glob(".cache_starlink_*.txt"), reverse=True)
+        if existing:
+            age_min = int((datetime.now(timezone.utc).timestamp() - existing[0].stat().st_mtime) / 60)
             freshness = "🟢 fresh" if age_min < 120 else "🟡 stale"
-            st.caption(f"Local TLE cache: {age_min} min old ({freshness})")
+            st.caption(f"TLE cache: {existing[0].name}  \n{age_min} min old — {freshness}")
         else:
             st.caption("No local TLE cache yet.")
 
