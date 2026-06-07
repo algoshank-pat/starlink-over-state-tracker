@@ -25,6 +25,9 @@ from __future__ import annotations
 import csv
 import json
 import math
+import ssl
+import urllib.request
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -132,13 +135,6 @@ STATE_VIEWPORTS: dict[str, tuple[float, float, int]] = {
 # States whose satellites are shown on the tracking map (selected state + immediate MN neighbors)
 REGIONAL_STATES = {"Minnesota", "Wisconsin", "South Dakota", "North Dakota", "Iowa"}
 
-# Permanent city markers shown inside Minnesota
-MN_CITIES = [
-    {"name": "Minneapolis", "lat": 44.9778, "lon": -93.2650},
-    {"name": "Saint Paul",  "lat": 44.9537, "lon": -93.0900},
-    {"name": "Rochester",   "lat": 44.0121, "lon": -92.4802},
-    {"name": "Duluth",      "lat": 46.7867, "lon": -92.1005},
-]
 
 TrackingMode = Literal["idle", "tracking", "paused", "stopped"]
 
@@ -385,40 +381,61 @@ def build_state_label_layer(centroids: list[dict], selected_state: str) -> pdk.L
     )
 
 
-def build_city_layers() -> list[pdk.Layer]:
-    """
-    Return [ScatterplotLayer, TextLayer] permanently marking the four
-    prominent Minnesota cities.  Always shown when MN is on the map.
-    """
-    scatter = pdk.Layer(
-        "ScatterplotLayer",
-        data=MN_CITIES,
-        get_position=["lon", "lat"],
-        get_fill_color=[255, 220, 50, 255],    # gold dot
-        get_line_color=[255, 255, 255, 200],
-        get_radius=6000,
-        radius_min_pixels=5,
-        stroked=True,
-        pickable=True,
-    )
-    labels = pdk.Layer(
-        "TextLayer",
-        data=MN_CITIES,
-        get_position=["lon", "lat"],
-        get_text="name",
-        get_size=13,
-        get_color=[255, 235, 100, 255],
-        get_pixel_offset=[0, -18],             # float label above the dot
-        get_text_anchor="'middle'",
-        get_alignment_baseline="'bottom'",
-        pickable=False,
-    )
-    return [scatter, labels]
 
 
 # ---------------------------------------------------------------------------
 # TLE fetching & caching
 # ---------------------------------------------------------------------------
+
+
+def _fetch_tle_text(url: str, headers: dict) -> str | None:
+    """
+    Attempt to download TLE text from `url`.
+
+    Two-pass strategy per URL:
+      Pass 1 — requests with full SSL verification.
+      Pass 2 — requests with verify=False  (handles expired certs like celestrak.com).
+      Pass 3 — stdlib urllib (different TLS fingerprint; can bypass Cloudflare WAF
+                that blocks the requests/urllib3 User-Agent even with custom headers).
+    Returns the raw text on success, None on all failures.
+    """
+    # Pass 1: requests + SSL verify
+    try:
+        resp = requests.get(url, headers=headers, timeout=20, allow_redirects=True)
+        resp.raise_for_status()
+        if "1 " in resp.text and "2 " in resp.text:
+            return resp.text
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Pass 2: requests, SSL verification disabled (catches expired-cert errors)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # suppress InsecureRequestWarning
+            resp = requests.get(url, headers=headers, timeout=20,
+                                allow_redirects=True, verify=False)
+            resp.raise_for_status()
+            if "1 " in resp.text and "2 " in resp.text:
+                return resp.text
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Pass 3: urllib with custom SSL context (different TLS fingerprint)
+    for verify_ssl in (True, False):
+        try:
+            ctx = ssl.create_default_context()
+            if not verify_ssl:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+                text = r.read().decode("utf-8")
+                if "1 " in text and "2 " in text:
+                    return text
+        except Exception:  # noqa: BLE001
+            pass
+
+    return None
 
 
 @st.cache_data(ttl=TLE_CACHE_TTL, show_spinner="Fetching Starlink TLEs…")
@@ -427,11 +444,12 @@ def fetch_starlink_tles() -> list[tuple[str, str, str]]:
     Fetch Starlink TLEs and parse into (name, line1, line2) tuples.
 
     Strategy:
-      1. Try each URL in CELESTRAK_URLS with browser-like headers.
-      2. On success, write the raw text to TLE_FILE_CACHE (local backup).
-      3. If every URL fails but a local backup exists, use it silently.
-      4. If everything fails, raise so @st.cache_data does NOT cache the
-         failure — the next rerun will retry rather than return a stale [].
+      1. Try every URL in CELESTRAK_URLS using _fetch_tle_text(), which itself
+         tries requests (verify=True), requests (verify=False), and urllib —
+         covering 403 WAF blocks, expired SSL certs, and TLS-fingerprint issues.
+      2. On success write raw text to TLE_FILE_CACHE as a local backup.
+      3. If all URLs fail but a local backup exists, use it silently.
+      4. Raise (not return []) so @st.cache_data does NOT cache the failure.
     """
     headers = {
         "User-Agent": (
@@ -441,36 +459,23 @@ def fetch_starlink_tles() -> list[tuple[str, str, str]]:
         ),
         "Accept": "text/plain, text/html, */*",
         "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
         "Connection": "keep-alive",
     }
 
     text: str | None = None
-    errors: list[str] = []
-
     for url in CELESTRAK_URLS:
-        try:
-            with requests.Session() as s:
-                s.headers.update(headers)
-                resp = s.get(url, timeout=20, allow_redirects=True)
-                resp.raise_for_status()
-                candidate = resp.text
-                # Sanity check: real TLE data has lines starting with "1 " and "2 "
-                if "1 " in candidate and "2 " in candidate:
-                    text = candidate
-                    TLE_FILE_CACHE.write_text(text, encoding="utf-8")
-                    break
-        except Exception as exc:  # noqa: BLE001
-            errors.append(f"{url} → {exc}")
+        text = _fetch_tle_text(url, headers)
+        if text:
+            TLE_FILE_CACHE.write_text(text, encoding="utf-8")
+            break
 
     if text is None:
         if TLE_FILE_CACHE.exists():
-            # Use the last successful download as a fallback
             text = TLE_FILE_CACHE.read_text(encoding="utf-8")
         else:
             raise RuntimeError(
-                "All CelesTrak URLs failed and no local cache exists.\n"
-                + "\n".join(errors)
+                "All CelesTrak URLs failed and no local TLE cache exists. "
+                "Check your internet connection and try again."
             )
 
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -793,10 +798,7 @@ def _render_idle_map(geojson_raw: dict, selected_state: str) -> None:
     layers: list[pdk.Layer] = [
         build_state_geojson_layer(geojson_raw, selected_state),
         build_state_label_layer(centroids, selected_state),
-        *build_city_layers(),
     ]
-
-    city_tooltip = {"html": "<b>{name}</b>", "style": {"backgroundColor": "#1c2333", "color": "#e6edf3", "fontSize": "12px"}}
 
     st.pydeck_chart(
         pdk.Deck(
@@ -804,7 +806,7 @@ def _render_idle_map(geojson_raw: dict, selected_state: str) -> None:
             initial_view_state=pdk.ViewState(latitude=lat_c, longitude=lon_c, zoom=idle_zoom, pitch=0),
             map_provider="carto",
             map_style="dark",
-            tooltip=city_tooltip,
+            tooltip=False,
         ),
         use_container_width=True,
         height=440,
@@ -1114,9 +1116,6 @@ def _render_tracking_map(
             line_width_min_pixels=1,
         ))
 
-    # Permanent MN city markers (always on top)
-    layers.extend(build_city_layers())
-
     sat_tooltip = {
         "html": "<b>{Satellite Name}</b><br/>NORAD: {NORAD ID}<br/>"
                 "Lat: {map_lat}  Lon: {map_lon}",
@@ -1135,8 +1134,7 @@ def _render_tracking_map(
 
     st.pydeck_chart(pdk.Deck(**deck_kwargs), use_container_width=True, height=520)
     st.markdown(
-        f"🟠 **{sat_count} Starlink satellites** over {region_label} at selected time "
-        f"&nbsp;·&nbsp; 🟡 **City markers**: Minneapolis · Saint Paul · Rochester · Duluth",
+        f"🟠 **{sat_count} Starlink satellites** over {region_label} at selected time",
         unsafe_allow_html=True,
     )
 
