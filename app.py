@@ -887,28 +887,28 @@ def list_saved_reports() -> list[dict]:
     Returns a list of dicts (newest first):
       { path, state, stop_dt (datetime), satellite_count (int), md (str) }
     """
-    reports = []
-    for p in sorted(Path(".").glob("*_session_report_*.txt") or [], reverse=True):
-        pass  # glob placeholder — real one below
-
+    import re
     results = []
     for p in sorted(Path(".").glob("*_session_report_*.md"), reverse=True):
+        # Skip non-session docs (GUIDE.md, PROMPT.md etc.)
+        if "_session_report_" not in p.stem:
+            continue
         try:
-            stem  = p.stem   # e.g. "Minnesota_session_report_20260607_183000"
-            parts = stem.split("_session_report_")
-            state = parts[0].replace("_", " ")
-            ts_str = parts[1]                       # "20260607_183000"
+            stem   = p.stem   # e.g. "Minnesota_session_report_20260607_183000"
+            parts  = stem.split("_session_report_")
+            state  = parts[0].replace("_", " ")
+            ts_str = parts[1]                          # "20260607_183000"
             stop_dt = datetime.strptime(ts_str, "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
             md = p.read_text(encoding="utf-8")
-            # Parse satellite count from the report header line
+
+            # Parse satellite count — report line looks like:
+            # "**Unique satellites tracked:** 42  "
+            # Use regex to pull the integer directly.
             sat_count = 0
-            for line in md.splitlines():
-                if "Unique satellites tracked:" in line:
-                    try:
-                        sat_count = int(line.split(":")[-1].strip().rstrip("  "))
-                    except ValueError:
-                        pass
-                    break
+            m = re.search(r"Unique satellites tracked:\*\*\s*(\d+)", md)
+            if m:
+                sat_count = int(m.group(1))
+
             results.append({
                 "path": p,
                 "state": state,
@@ -1665,8 +1665,8 @@ def main() -> None:
 
     render_report()
 
-    # Show historical reports on idle screen
-    if mode == "idle":
+    # Show historical reports on idle and stopped screens
+    if mode in ("idle", "stopped"):
         render_previous_reports()
 
 
