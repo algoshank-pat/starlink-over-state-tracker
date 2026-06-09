@@ -1,21 +1,72 @@
-# Stored credentials (never commit)
+# ================================================================
+#  .gitignore  —  Starlink Over-State Tracker
+#  Full-stack Python / Streamlit project
+# ================================================================
+
+# ── Secrets & credentials (NEVER commit these) ──────────────────
+.env
+.env.local
+.env.production
+.env.staging
+# NOTE: .env.example is intentionally NOT excluded — it's the safe template
 .starlink_credentials.json
+secrets.json
+*.pem
+*.key
+*.p12
 
-# Session crash-recovery sentinel
-.session_active.json
+# ── Session / runtime state ──────────────────────────────────────
+.session_active.json   # crash-recovery sentinel
 
-# Runtime-generated output files
+# ── App-generated data files ─────────────────────────────────────
 .cache_us_states.json
 .cache_starlink_*.txt
 *_active_session.csv
 *_session_report_*.md
 
-# Python
+# ── Python ───────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+pip-wheel-metadata/
+.installed.cfg
+MANIFEST
+
+# ── Virtual environments ──────────────────────────────────────────
 .venv/
 venv/
+env/
+ENV/
+.virtualenv/
 
-# Streamlit
-.streamlit/
+# ── Streamlit ─────────────────────────────────────────────────────
+.streamlit/secrets.toml   # Streamlit's own secrets file
+
+# ── IDEs & editors ────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Testing & coverage ────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+
+# ── Jupyter ───────────────────────────────────────────────────────
+.ipynb_checkpoints/
+
+# ── OS ────────────────────────────────────────────────────────────
+desktop.ini
+ehthumbs.db
